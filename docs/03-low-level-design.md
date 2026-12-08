@@ -666,7 +666,7 @@ parse_condition = io.expr.parse_query;  format_condition = io.expr.format_query;
 |---|---|
 | `CardType(name, count, also)` | A named kind of card. `also` holds extra tags. The name itself is a tag (casefolded). |
 | `DeckSetup(size, types, mode, decklist)`, `build_deck` | `mode="types"`: the card types become `Deck.from_counts`, and the remainder is filler. `mode="decklist"`: `parse_decklist`. Errors are worded for players. |
-| `PlaySetup(go_first, draws_per_turn, extra_draws)` | Becomes a `GameConfig` (hand 7). Extra draws on the same turn add up. |
+| `PlaySetup(go_first, draws_per_turn, draw_on_turns)` | Becomes a `GameConfig` (hand 7). `draw_on_turns` holds `(turn, cards)` pairs that become `draw_overrides`: the exact draws on that turn, turn 1 included. A turn must be 1 or later and listed once, with 0 or more cards. The GUIs do not offer `extra_draws`. |
 | `MulliganSetup(enabled, keep, protect, max_mulligans, free_first)` | Becomes a `MulliganConfig`. `keep` holds kinds of hand, each a tuple of `KeepRule(card_type, low, high)` lines (FR-105, ADR-0014); `()` means keep any hand, and the default is one kind, 2 to 5 land. `protect` holds `(type, keep up to)` in priority order. |
 | `keep_condition(keep)`, `keep_rule_words` | Kinds → `Or` of kinds, each the `And` of its lines' `Between`s. A single line or single kind is not wrapped (so one line stays a plain `Between`); no kinds → `Const(True)`. A kind with no lines, or a line with low > high, is a `ValidationError`. Words: "keep a hand with 3 to 5 land, or with 2 land and 1 to 7 ramp" (an amount with low = high is one number). |
 | `Requirement(kind, amount, card_type, turn)`, `Goal(groups, custom)` | Kinds: "at least" (`>=`), "at most" (`<=`), "exactly" (`==`), "none" (`== 0`). Each line is wrapped in `At(turn)`. `groups` holds kinds of good game (FR-106, ADR-0015): `Or` of kinds, each the `And` of its lines, never wrapped needlessly (like `keep_condition`). `Goal.all_of(*lines)` / `Goal.any_of(*lines)` build the old "all" / "any" shapes; `requirements` lists every line. A kind with no lines is a `ValidationError`. A non-empty `custom` (the typed rule) overrides the lines. `describe_goal` joins lines with "and" and kinds with "or" (", or" once a kind has several lines). |
@@ -687,7 +687,7 @@ parse_condition = io.expr.parse_query;  format_condition = io.expr.format_query;
 | Part | Contents |
 |---|---|
 | Building blocks | `Tooltip`, `spin`, `choice` (its `postcommand` re-reads the card-type names live from step 1), `text_entry`, `RowList` (editable rows with a remove button), `toggle` |
-| Step panels | `DeckPanel` (format buttons, size, types table or decklist with file loading), `PlayPanel` (go first, draws, extra draws, mulligan section) |
+| Step panels | `DeckPanel` (format buttons, size, types table or decklist with file loading), `PlayPanel` (go first, draws, turns with a different number of draws, mulligan section) |
 | `GoalBuilder` | `RowList` of `[kind][amount][type][turn]` lines, all/any, and "type my own rule" (pre-filled from the lines) |
 | `QuestionPage` | Intro, inputs, an Answer button, headline, details, a `Treeview` whose label column auto-sizes, and a legend. Subclasses implement `build()` and `prepare()`; `prepare` reads the widgets on the UI thread and returns the work for the worker. |
 | Pages | `ChancesPage` (with optional "only count games where"), `DrawsPage`, `TurnsPage`, `MulliganPage`, `HowManyPage` |

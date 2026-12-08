@@ -15,6 +15,7 @@ import { MAX_TURN } from "./forms/model.ts";
 import type { Core } from "./engine/core.ts";
 import {
   lastPlayableTurn,
+  usableDrawOn,
   offeredNames,
   parseForm,
   parseWhole,
@@ -138,6 +139,9 @@ export function App({ core, makeWorker, remember = true }: Props): ReactNode {
         focusTarget.current =
           group !== undefined && group.rules.length > 1 ? `#add-goal-line-${group.id}` : "#add-goal-kind";
       }
+      if (action.type === "drawRowAdded")
+        focusTarget.current = `[data-field="draw:${String(state.nextId)}:turn"]`;
+      if (action.type === "drawRowRemoved") focusTarget.current = "#add-draw-row";
       if (action.type === "protectAdded") focusTarget.current = `[data-row="${String(state.nextId)}"] select`;
       if (action.type === "protectRemoved") focusTarget.current = "#add-protect";
       if (action.type === "varyAdded") focusTarget.current = `[data-row="${String(state.nextId)}"] select`;
@@ -160,7 +164,10 @@ export function App({ core, makeWorker, remember = true }: Props): ReactNode {
   const draws = parseWhole(form.drawsPerTurn);
   const lastTurn =
     size !== null && draws !== null
-      ? lastPlayableTurn({ goFirst: form.goFirst, drawsPerTurn: draws }, size)
+      ? lastPlayableTurn(
+          { goFirst: form.goFirst, drawsPerTurn: draws, drawOn: usableDrawOn(form.drawRows) },
+          size,
+        )
       : MAX_TURN;
 
   return (

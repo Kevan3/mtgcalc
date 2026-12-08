@@ -120,7 +120,7 @@ Deck
 
 **Cards drawn each turn.** Normally 1.
 
-**Extra cards drawn.** Use this for card draw you can count on, for example *On turn 3 draw 2 extra* for a draw-two spell on turn 3.
+**Turns where you draw a different number.** Use this when you can count on drawing a different number of cards on a particular turn, for example *On turn 3 I draw 2 cards* for a draw-two spell on turn 3. Press **Add a turn** for each one. The number is the exact number of cards you draw on that turn, so it replaces your normal number for that turn; every other turn keeps the normal number. A turn can be listed only once. If you list turn 1, it also replaces the "going first skips the draw" rule: *On turn 1 I draw 1 card* means you draw 1 even when you go first.
 
 ### Mulligans (optional)
 

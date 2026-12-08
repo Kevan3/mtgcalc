@@ -11,6 +11,7 @@ import {
   type GoalRow,
   type KeepGroupRow,
   type KeepRuleRow,
+  type DrawRow,
   type ProtectRow,
   type TypeRow,
   type VaryRow,
@@ -33,6 +34,12 @@ function isVaryRow(x: unknown): x is VaryRow {
   if (typeof x !== "object" || x === null) return false;
   const r = x as Record<string, unknown>;
   return isString(r["id"]) && isString(r["cardType"]) && isString(r["low"]) && isString(r["high"]);
+}
+
+function isDrawRow(x: unknown): x is DrawRow {
+  if (typeof x !== "object" || x === null) return false;
+  const r = x as Record<string, unknown>;
+  return isString(r["id"]) && isString(r["turn"]) && isString(r["cards"]);
 }
 
 function isProtectRow(x: unknown): x is ProtectRow {
@@ -98,6 +105,7 @@ const ADDED = {
   lastTurn: "5",
   mulligans: false,
   keep: [{ id: "k1", rules: [{ id: "k2", cardType: "land", min: "2", max: "5" }] }],
+  drawRows: [],
   protect: [{ id: "p1", cardType: "land", upTo: "3" }],
   maxMulligans: "2",
   freeFirst: false,
@@ -199,6 +207,9 @@ export function isAppState(x: unknown): x is AppState {
     isString(f.deckSize) &&
     typeof f.goFirst === "boolean" &&
     isString(f.drawsPerTurn) &&
+    Array.isArray(f.drawRows) &&
+    f.drawRows.length <= 50 &&
+    f.drawRows.every(isDrawRow) &&
     Array.isArray(f.types) &&
     f.types.length <= 50 &&
     f.types.every(isTypeRow) &&

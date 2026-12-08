@@ -102,8 +102,9 @@ def test_type_names() -> None:
 
 
 def test_build_scenario_play_and_mulligans() -> None:
-    sc = forms.build_scenario(DECK, PlaySetup(False, 1, ((3, 2), (3, 1))), MulliganSetup())
-    assert sc.game.draws_through(3) == 3 + 3 and sc.mulligan is None
+    sc = forms.build_scenario(DECK, PlaySetup(False, 1, ((3, 2),)), MulliganSetup())
+    assert sc.game.draw_overrides == ((3, 2),) and sc.game.draws_through(3) == 1 + 1 + 2
+    assert sc.mulligan is None
     sc = scenario(enabled=True, keep=(), protect=(("land", 3),), free_first=True)
     assert sc.mulligan is not None and sc.mulligan.free_mulligans == 1
     assert "Mulligans allowed" in forms.describe_scenario(sc)
@@ -125,9 +126,24 @@ def test_mulligan_setup_errors(mull: dict[str, object]) -> None:
         scenario(**mull)
 
 
-def test_extra_draws_must_be_after_turn_0() -> None:
+def test_draw_on_turns_must_start_at_turn_1() -> None:
+    with pytest.raises(ValidationError, match="turns start at 1"):
+        forms.build_scenario(DECK, PlaySetup(draw_on_turns=((0, 1),)), MulliganSetup())
+
+
+def test_draw_on_turns_cannot_list_a_turn_twice() -> None:
+    with pytest.raises(ValidationError, match="turn 3 is listed twice"):
+        forms.build_scenario(DECK, PlaySetup(draw_on_turns=((3, 2), (3, 1))), MulliganSetup())
+
+
+def test_draw_on_turns_rejects_negative_counts() -> None:
     with pytest.raises(ValidationError):
-        forms.build_scenario(DECK, PlaySetup(extra_draws=((0, 1),)), MulliganSetup())
+        forms.build_scenario(DECK, PlaySetup(draw_on_turns=((3, -1),)), MulliganSetup())
+
+
+def test_turn_1_count_replaces_the_go_first_skip() -> None:
+    game = forms.build_scenario(DECK, PlaySetup(True, 1, ((1, 1),)), MulliganSetup()).game
+    assert [game.draws_on_turn(t) for t in (1, 2)] == [1, 1]
 
 
 # --- goals ------------------------------------------------------------------------------

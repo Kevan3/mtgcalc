@@ -238,6 +238,21 @@ test.describe("a player curious about their draws", () => {
     await expectNoJargon(page);
   });
 
+  test("says a draw-three spell on turn 3 gives them more cards", async ({ page }) => {
+    await page.goto("/");
+    await settledHeadline(page);
+    await page.getByRole("radio", { name: /How many will I draw\?/u }).check();
+    await page.getByLabel("Show every turn up to").selectOption({ label: "turn 4" });
+    await page.getByRole("button", { name: "+ Add a turn" }).click();
+    await page.getByLabel("Different draw 1: which turn").fill("3");
+    await page.getByLabel("Different draw 1: how many cards").fill("3");
+    // 24 of 60, going first: draws of 0 + 1 + 3 + 1, so 12 cards seen by turn 4, 12 x 0.4 = 4.80.
+    await expect(await settledHeadline(page)).toHaveText(
+      "On average you will have seen 4.80 land by turn 4.",
+    );
+    await expectNoJargon(page);
+  });
+
   test("watches a chance grow turn by turn", async ({ page }) => {
     await page.goto("/");
     await settledHeadline(page);

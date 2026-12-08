@@ -67,15 +67,34 @@ describe("small helpers", () => {
   });
 
   it("counts draws as the game does (going first skips turn 1)", () => {
-    expect(drawsThrough({ goFirst: true, drawsPerTurn: 1 }, 3)).toBe(2);
-    expect(drawsThrough({ goFirst: false, drawsPerTurn: 1 }, 3)).toBe(3);
-    expect(drawsThrough({ goFirst: false, drawsPerTurn: 2 }, 0)).toBe(0);
+    expect(drawsThrough({ goFirst: true, drawsPerTurn: 1, drawOn: [] }, 3)).toBe(2);
+    expect(drawsThrough({ goFirst: false, drawsPerTurn: 1, drawOn: [] }, 3)).toBe(3);
+    expect(drawsThrough({ goFirst: false, drawsPerTurn: 2, drawOn: [] }, 0)).toBe(0);
+  });
+
+  it("counts exact draws on listed turns, even turn 1 when going first", () => {
+    const drawOn = [
+      { turn: 1, cards: 1 },
+      { turn: 3, cards: 3 },
+      { turn: 4, cards: 0 },
+    ];
+    expect(drawsThrough({ goFirst: true, drawsPerTurn: 1, drawOn }, 1)).toBe(1);
+    expect(drawsThrough({ goFirst: true, drawsPerTurn: 1, drawOn }, 3)).toBe(1 + 1 + 3);
+    expect(drawsThrough({ goFirst: false, drawsPerTurn: 2, drawOn }, 5)).toBe(1 + 2 + 3 + 0 + 2);
+  });
+
+  it("finds the last playable turn when some turns draw more or less", () => {
+    const play = { goFirst: true, drawsPerTurn: 1, drawOn: [{ turn: 3, cards: 3 }] };
+    // 7 + (0 + 1 + 3) = 11 on turn 3; turn 4 would need 12.
+    expect(lastPlayableTurn(play, 11)).toBe(3);
+    expect(lastPlayableTurn(play, 10)).toBe(2);
+    expect(lastPlayableTurn({ ...play, drawOn: [{ turn: 2, cards: 0 }] }, 8)).toBe(3);
   });
 
   it("knows the last turn a deck has cards for", () => {
-    expect(lastPlayableTurn({ goFirst: true, drawsPerTurn: 1 }, 10)).toBe(4); // 7 + 3
-    expect(lastPlayableTurn({ goFirst: false, drawsPerTurn: 1 }, 10)).toBe(3);
-    expect(lastPlayableTurn({ goFirst: true, drawsPerTurn: 0 }, 7)).toBe(20);
+    expect(lastPlayableTurn({ goFirst: true, drawsPerTurn: 1, drawOn: [] }, 10)).toBe(4); // 7 + 3
+    expect(lastPlayableTurn({ goFirst: false, drawsPerTurn: 1, drawOn: [] }, 10)).toBe(3);
+    expect(lastPlayableTurn({ goFirst: true, drawsPerTurn: 0, drawOn: [] }, 7)).toBe(20);
   });
 
   it("offers types, their 'also' names, then any card", () => {
@@ -218,6 +237,69 @@ describe("parseForm", () => {
     });
   });
 
+  it("reads the turns where you draw a different number", () => {
+    const parsed = parseForm(
+      {
+        ...base,
+        drawRows: [
+          { id: "d1", turn: "3", cards: "2" },
+          { id: "d2", turn: "1", cards: "0" },
+        ],
+      },
+      testCore,
+    );
+    expect(parsed.ok && parsed.setup.play.drawOn).toEqual([
+      { turn: 3, cards: 2 },
+      { turn: 1, cards: 0 },
+    ]);
+  });
+
+  it.each([
+    [{ turn: "0", cards: "1" }, "draw:d1:turn", "Use a whole number of a turn, from 1 to 20."],
+    [{ turn: "x", cards: "1" }, "draw:d1:turn", "Use a whole number of a turn, from 1 to 20."],
+    [{ turn: "21", cards: "1" }, "draw:d1:turn", "Use a whole number of a turn, from 1 to 20."],
+    [{ turn: "3", cards: "" }, "draw:d1:cards", "Use a whole number from 0 to 10."],
+    [{ turn: "3", cards: "11" }, "draw:d1:cards", "Use a whole number from 0 to 10."],
+  ])("explains a bad turn row %j", (row, field, message) => {
+    expect(issues({ ...base, drawRows: [{ id: "d1", ...row }] })[field]).toBe(message);
+  });
+
+  it("points at the second row when a turn is listed twice", () => {
+    const found = issues({
+      ...base,
+      drawRows: [
+        { id: "d1", turn: "3", cards: "2" },
+        { id: "d2", turn: " 3", cards: "1" },
+      ],
+    });
+    expect(found).toEqual({ "draw:d2:turn": "Turn 3 is already in the list." });
+  });
+
+  it("still sees a repeated turn when the first row's number of cards is wrong", () => {
+    const found = issues({
+      ...base,
+      drawRows: [
+        { id: "d1", turn: "3", cards: "x" },
+        { id: "d2", turn: "3", cards: "1" },
+      ],
+    });
+    expect(found).toEqual({
+      "draw:d1:cards": "Use a whole number from 0 to 10.",
+      "draw:d2:turn": "Turn 3 is already in the list.",
+    });
+  });
+
+  it("counts the cards of a listed turn when working out the last turn", () => {
+    // 7 + (0 + 1 + 5) = 13 cards by turn 3 does not fit a 12-card deck, so turn 3 is not playable.
+    const form = { ...base, deckSize: "12", drawRows: [{ id: "d1", turn: "3", cards: "5" }] };
+    expect(
+      issues({
+        ...form,
+        goal: [{ id: "k", rules: [{ id: "r", kind: "at least", amount: "1", cardType: "land", turn: "3" }] }],
+      }),
+    ).not.toEqual({});
+  });
+
   it("reports every problem at once, each in its own place", () => {
     const fields = Object.keys(issues({ ...base, deckSize: "", drawsPerTurn: "x", goal: [] })) as FieldId[];
     expect(fields.sort()).toEqual(["deckSize", "drawsPerTurn", "goal"]);
@@ -281,6 +363,7 @@ describe("whatever the form accepts, the engine accepts (property)", () => {
         types,
         goFirst: r.goFirst,
         drawsPerTurn: String(r.draws),
+        drawRows: [],
         // "all": one kind with every line; "any": one kind per line; "mixed": two kinds.
         goal: shape(
           r.combine,

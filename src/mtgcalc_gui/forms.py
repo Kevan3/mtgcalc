@@ -162,7 +162,7 @@ class PlaySetup:
 
     go_first: bool = True
     draws_per_turn: int = 1
-    extra_draws: tuple[tuple[int, int], ...] = ()  # (turn, extra cards)
+    draw_on_turns: tuple[tuple[int, int], ...] = ()  # (turn, exactly this many cards)
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,7 +261,7 @@ def build_scenario(deck: DeckSetup, play: PlaySetup, mull: MulliganSetup) -> Sce
         hand_size=7,
         on_play=play.go_first,
         draws_per_turn=play.draws_per_turn,
-        extra_draws=_merge_extra(play.extra_draws),
+        draw_overrides=_draw_on_turns(play.draw_on_turns),
     )
     mulligan = None
     if mull.enabled:
@@ -306,13 +306,17 @@ def keep_condition(keep: tuple[tuple[KeepRule, ...], ...]) -> Condition:
     return kinds[0] if len(kinds) == 1 else Or(tuple(kinds))
 
 
-def _merge_extra(extra: tuple[tuple[int, int], ...]) -> dict[int, int]:
-    merged: dict[int, int] = {}
-    for turn, n in extra:
+def _draw_on_turns(rows: tuple[tuple[int, int], ...]) -> dict[int, int]:
+    exact: dict[int, int] = {}
+    for turn, n in rows:
         if turn < 1:
-            raise ValidationError("extra cards", "extra cards are drawn on turn 1 or later")
-        merged[turn] = merged.get(turn, 0) + n
-    return merged
+            raise ValidationError("cards drawn on a turn", "turns start at 1")
+        if n < 0:
+            raise ValidationError("cards drawn on a turn", "cannot draw a negative number of cards")
+        if turn in exact:
+            raise ValidationError("cards drawn on a turn", f"turn {turn} is listed twice")
+        exact[turn] = n
+    return exact
 
 
 def describe_scenario(sc: Scenario) -> str:

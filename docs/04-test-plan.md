@@ -306,7 +306,7 @@ shows it can fail. Increment 2 automates this with `mutmut` (§11).
 | Rust core unit tests | Hand-derived values (A1, a hypergeometric tail), Python's messages, closed form vs. turn-by-turn sum | `native/core` |
 | Core conformance | The pure-Python reference (`MTGCALC_ENGINE=python`) on the same JSON: generated plain, multi-checkpoint and web-shaped cases; A1, A4–A8; identical state-limit behaviour; 26 kinds of invalid input with identical field and message; every Unicode code point | `tests/engine/test_core_conformance.py` |
 | WebAssembly conformance | Python's answers in `web/fixtures/forms.json` | `web/src/forms/wasm.test.ts` |
-| Form-layer parity | Python's `build_scenario`, `goal_condition`, `chances`, `pct`, `in_words` (64 cases, 325 percentages) | `web/src/forms/parity.test.ts` |
+| Form-layer parity | Python's `build_scenario`, `goal_condition`, `chances`, `pct`, `in_words` (64 cases, 325 percentages); the fixtures randomize exact draws on some turns (turn 1 and zero-card turns included), so `draw_overrides` parity is exercised | `web/src/forms/parity.test.ts` |
 | Form validation | Hand-written expectations per message; property test: every accepted form gets an answer in [0, 1] from the real `.wasm` | `web/src/forms/parse.test.ts` |
 | Live scheduler | A fake clock; property test over random interleavings of typing, time, replies and crashes | `web/src/engine/scheduler.test.ts` |
 | Components | The real app with the real WebAssembly in-process (no worker) | `web/src/App.test.tsx` |

@@ -33,6 +33,8 @@ export const HINTS = {
   rule: "Write a good game as a rule. Lines without @ are checked in the opening hand.",
   goFirst: "Going first, you skip your first draw. In multiplayer games like Commander, nobody skips it.",
   draws: "Normally 1. Use 2 if something lets you draw an extra card every turn.",
+  drawOn:
+    "Only if a turn is different, for example a draw-two spell on turn 3. “On turn 3 I draw 2 cards” means exactly 2 cards on that turn; every other turn uses your normal number. Listing turn 1 replaces the rule that going first skips the draw.",
   mulligans:
     "Shuffle away a bad opening hand and draw 7 new cards, then put 1 card on the bottom for each mulligan you have taken (the London mulligan).",
   keep: "A hand is kept if it fits any one kind of hand below, and it fits a kind when every line is true. Any other hand is mulliganed. The hand after your last mulligan is always kept.",

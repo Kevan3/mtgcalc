@@ -75,6 +75,20 @@ describe("storage", () => {
     });
   });
 
+  it("loads a setup saved before turns with a different draw existed, with none listed", () => {
+    const old = { ...initialState(), form: { ...initialState().form } } as Record<string, unknown>;
+    Reflect.deleteProperty(old["form"] as Record<string, unknown>, "drawRows");
+    expect(loadState(memory({ [STORAGE_KEY]: JSON.stringify(old) }))?.form.drawRows).toEqual([]);
+  });
+
+  it("round-trips the turns where you draw a different number", () => {
+    const state = initialState();
+    const withRows = { ...state, form: { ...state.form, drawRows: [{ id: "d1", turn: "3", cards: "2" }] } };
+    const store = memory();
+    saveState(withRows, store);
+    expect(loadState(store)).toEqual(withRows);
+  });
+
   it.each([
     ["need", { hmMode: "one", hmAim: "target", hmSlots: "20" }],
     ["split", { hmMode: "share", hmAim: "best", hmSlots: "20" }],
@@ -150,6 +164,9 @@ describe("storage", () => {
     ["a bad keep line", { keep: [{ id: "k1", rules: [{ id: "k2", cardType: "land", min: 2, max: "5" }] }] }],
     ["a keep line that is not an object", { keep: [{ id: "k1", rules: [null] }] }],
     ["an old keep rule that is not text", { keep: "land", keepType: 3 }],
+    ["a bad different-draw row", { drawRows: [{ id: "1", turn: 3, cards: "2" }] }],
+    ["different-draw rows that are not a list", { drawRows: "3" }],
+    ["too many different-draw rows", { drawRows: Array(51).fill({ id: "x", turn: "2", cards: "2" }) }],
     ["an unknown how-many aim", { hmAim: "most" }],
     ["a bad keep-first row", { protect: [{ id: "1", cardType: 3, upTo: "1" }] }],
     ["a keep-first row that is not an object", { protect: ["land"] }],
