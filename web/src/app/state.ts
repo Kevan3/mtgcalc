@@ -17,6 +17,7 @@ import {
   goalRows,
   type KeepGroupRow,
   type KeepRuleRow,
+  type DrawRow,
   type ProtectRow,
   type VaryRow,
   type Kind,
@@ -38,6 +39,9 @@ export type Action =
   | { readonly type: "typeRemoved"; readonly id: string }
   | { readonly type: "goFirst"; readonly value: boolean }
   | { readonly type: "drawsPerTurn"; readonly value: string }
+  | { readonly type: "drawRowChanged"; readonly id: string; readonly patch: Partial<Omit<DrawRow, "id">> }
+  | { readonly type: "drawRowAdded" }
+  | { readonly type: "drawRowRemoved"; readonly id: string }
   | { readonly type: "goalChanged"; readonly id: string; readonly patch: Partial<Omit<GoalRow, "id">> }
   /** Adds a line to a kind of good game ("and also"). */
   | { readonly type: "goalLineAdded"; readonly group: string }
@@ -230,6 +234,7 @@ export function fromExample(example: Example, firstId = 1): AppState {
       decklist: example.decklist ?? "",
       goFirst: example.goFirst,
       drawsPerTurn: "1",
+      drawRows: [],
       goal,
       useRule: false,
       rule: "",
@@ -370,6 +375,20 @@ export function reducer(state: AppState, action: Action): AppState {
       return next({ goFirst: action.value });
     case "drawsPerTurn":
       return next({ drawsPerTurn: action.value });
+    case "drawRowChanged":
+      return next({ drawRows: patchRow<DrawRow>(form.drawRows, action.id, action.patch) });
+    case "drawRowAdded": {
+      // The first turn from 2 on that is not in the list yet.
+      const used = new Set(form.drawRows.map((r) => r.turn.trim()));
+      let turn = 2;
+      while (used.has(String(turn))) turn += 1;
+      return next(
+        { drawRows: [...form.drawRows, { id: String(state.nextId), turn: String(turn), cards: "2" }] },
+        1,
+      );
+    }
+    case "drawRowRemoved":
+      return next({ drawRows: form.drawRows.filter((r) => r.id !== action.id) });
     case "goalChanged":
       return next({
         goal: form.goal.map((g) => ({ ...g, rules: patchRow<GoalRow>(g.rules, action.id, action.patch) })),

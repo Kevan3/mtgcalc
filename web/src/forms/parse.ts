@@ -12,7 +12,9 @@ import {
   MAX_MULLIGANS,
   MAX_TURN,
   type CardType,
+  type DrawOn,
   type Decklist,
+  type DrawRow,
   type FormState,
   type Goal,
   type GoalRow,
@@ -31,6 +33,7 @@ import { readDecklist, readRule } from "./text.ts";
 export type FieldId =
   | "deckSize"
   | "drawsPerTurn"
+  | `draw:${string}:${"turn" | "cards"}`
   | "types"
   | "goal"
   | "decklist"
@@ -87,17 +90,49 @@ export function parseWhole(text: string): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
+/** Cards drawn in the draw step of turn `t >= 1` (Python's `GameConfig.draws_on_turn`). */
+function drawsOnTurn(play: PlaySetup, t: number): number {
+  return play.drawOn.find((d) => d.turn === t)?.cards ?? (t === 1 && play.goFirst ? 0 : play.drawsPerTurn);
+}
+
 /** Cards drawn after the opening hand, through the draw step of `turn` (ADR-0004). */
 export function drawsThrough(play: PlaySetup, turn: number): number {
-  if (turn <= 0) return 0;
-  return turn * play.drawsPerTurn - (play.goFirst ? play.drawsPerTurn : 0);
+  let total = 0;
+  for (let t = 1; t <= turn; t += 1) total += drawsOnTurn(play, t);
+  return total;
+}
+
+/** A row's turn, if it is a whole number from 1 to MAX_TURN. */
+function rowTurn(row: DrawRow): number | null {
+  const turn = parseWhole(row.turn);
+  return turn !== null && turn >= 1 && turn <= MAX_TURN ? turn : null;
+}
+
+/** A row's cards, if they are a whole number from 0 to MAX_DRAWS. */
+function rowCards(row: DrawRow): number | null {
+  const cards = parseWhole(row.cards);
+  return cards !== null && cards <= MAX_DRAWS ? cards : null;
+}
+
+/** The rows that are filled in properly; the first row wins for a turn (`parseForm` shows the mistakes). */
+export function usableDrawOn(rows: readonly DrawRow[]): DrawOn[] {
+  const out: DrawOn[] = [];
+  for (const row of rows) {
+    const turn = rowTurn(row);
+    const cards = rowCards(row);
+    if (turn !== null && cards !== null && !out.some((d) => d.turn === turn)) out.push({ turn, cards });
+  }
+  return out;
 }
 
 /** The latest turn the deck has cards for (at most MAX_TURN). */
 export function lastPlayableTurn(play: PlaySetup, deckSize: number): number {
-  let t = 0;
-  while (t < MAX_TURN && HAND_SIZE + drawsThrough(play, t + 1) <= deckSize) t += 1;
-  return t;
+  let seen = HAND_SIZE;
+  for (let t = 1; t <= MAX_TURN; t += 1) {
+    seen += drawsOnTurn(play, t);
+    if (seen > deckSize) return t - 1;
+  }
+  return MAX_TURN;
 }
 
 /** A name as the player wrote it (spaces tidied, capitals kept), for display. */
@@ -410,7 +445,21 @@ export function parseForm(form: FormState, core: Core): Parsed {
   if (draws === null || draws > MAX_DRAWS) {
     c.problem("drawsPerTurn", `Use a whole number from 0 to ${MAX_DRAWS} (usually 1).`);
   }
-  const play: PlaySetup = { goFirst: form.goFirst, drawsPerTurn: draws ?? 1 };
+  const listed = new Set<number>();
+  for (const row of form.drawRows) {
+    const turn = rowTurn(row);
+    if (turn === null) {
+      c.problem(`draw:${row.id}:turn`, `Use a whole number of a turn, from 1 to ${MAX_TURN}.`);
+    } else if (listed.has(turn)) {
+      c.problem(`draw:${row.id}:turn`, `Turn ${turn} is already in the list.`);
+    } else {
+      listed.add(turn);
+    }
+    if (rowCards(row) === null)
+      c.problem(`draw:${row.id}:cards`, `Use a whole number from 0 to ${MAX_DRAWS}.`);
+  }
+  const drawOn = usableDrawOn(form.drawRows);
+  const play: PlaySetup = { goFirst: form.goFirst, drawsPerTurn: draws ?? 1, drawOn };
 
   // Step 3: the question, and a good game as lines or as a typed rule.
   const last = size !== null && draws !== null ? lastPlayableTurn(play, size) : MAX_TURN;

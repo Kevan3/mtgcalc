@@ -182,7 +182,7 @@ export function buildRequest(setup: Setup): Request {
     hand_size: HAND_SIZE,
     on_play: setup.play.goFirst,
     draws_per_turn: setup.play.drawsPerTurn,
-    draw_overrides: [],
+    draw_overrides: [...setup.play.drawOn].sort((a, b) => a.turn - b.turn).map((d) => [d.turn, d.cards]),
     extra_draws: [],
   };
   const mulligan = mulliganJson(setup);

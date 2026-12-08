@@ -32,6 +32,13 @@ export interface DeckSetup {
 export interface PlaySetup {
   readonly goFirst: boolean;
   readonly drawsPerTurn: number;
+  /** Turns where exactly this many cards are drawn instead (Python's `draw_overrides`). */
+  readonly drawOn: readonly DrawOn[];
+}
+
+export interface DrawOn {
+  readonly turn: number;
+  readonly cards: number;
 }
 
 export interface Requirement {
@@ -163,6 +170,13 @@ export interface VaryRow {
   readonly high: string;
 }
 
+/** "On turn 3 I draw 2 cards", as typed. */
+export interface DrawRow {
+  readonly id: string;
+  readonly turn: string;
+  readonly cards: string;
+}
+
 export interface ProtectRow {
   readonly id: string;
   readonly cardType: string;
@@ -191,6 +205,8 @@ export interface FormState {
   readonly decklist: string;
   readonly goFirst: boolean;
   readonly drawsPerTurn: string;
+  /** Turns where you draw a different number than usual. */
+  readonly drawRows: readonly DrawRow[];
   /** The kinds of good game (any one will do), each with lines that must all hold. */
   readonly goal: readonly GoalGroupRow[];
   /** Write my own rule instead of the lines. */

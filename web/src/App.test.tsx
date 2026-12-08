@@ -554,6 +554,21 @@ describe("App", () => {
     expect(screen.getByText("Use a whole number from 0 to 6.")).toBeInTheDocument();
   });
 
+  it("lets the player set the exact cards drawn on a turn, and says what is wrong", async () => {
+    const { user } = setup();
+    await user.click(screen.getByRole("button", { name: "+ Add a turn" }));
+    expect(screen.getByLabelText("Different draw 1: which turn")).toHaveFocus();
+    expect(screen.getByLabelText("Different draw 1: which turn")).toHaveValue("2");
+    const cards = screen.getByLabelText("Different draw 1: how many cards");
+    await user.clear(cards);
+    await user.type(cards, "x");
+    await user.tab();
+    expect(screen.getByText("Use a whole number from 0 to 10.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Remove different draw line 1" }));
+    expect(screen.getByRole("button", { name: "+ Add a turn" })).toHaveFocus();
+    expect(screen.queryByLabelText("Different draw 1: which turn")).toBeNull();
+  });
+
   it("sets the free first mulligan with the Commander format", async () => {
     const { user } = setup();
     await user.click(screen.getByRole("checkbox", { name: "Mulligan bad opening hands" }));

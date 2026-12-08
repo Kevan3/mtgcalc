@@ -191,6 +191,20 @@ describe("reducer", () => {
     expect(apply(start, { type: "goalLineAdded", group: "nope" })).toBe(start);
   });
 
+  it("adds, edits and removes the turns where you draw a different number", () => {
+    expect(start.form.drawRows).toEqual([]);
+    const one = apply(start, { type: "drawRowAdded" });
+    expect(one.form.drawRows).toEqual([{ id: String(start.nextId), turn: "2", cards: "2" }]);
+    const two = apply(one, { type: "drawRowAdded" });
+    expect(two.form.drawRows.map((r) => r.turn)).toEqual(["2", "3"]); // a fresh turn each time
+    expect(new Set(two.form.drawRows.map((r) => r.id)).size).toBe(2);
+    const id = one.form.drawRows[0]?.id ?? "";
+    const edited = apply(two, { type: "drawRowChanged", id, patch: { turn: "1", cards: "0" } });
+    expect(edited.form.drawRows[0]).toMatchObject({ turn: "1", cards: "0" });
+    const gone = apply(edited, { type: "drawRowRemoved", id });
+    expect(gone.form.drawRows.map((r) => r.turn)).toEqual(["3"]);
+  });
+
   it("builds kinds of good game: and-lines, or-kinds and removal", () => {
     const kind1 = start.form.goal[0]?.id ?? "";
     const three = apply(

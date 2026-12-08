@@ -38,9 +38,11 @@ TIPS: dict[str, str] = {
     "cards then count as mdfc, as land and as removal.",
     "go_first": "Going first, you skip your first draw. In multiplayer games (like "
     "Commander) nobody skips it.",
-    "draws": "Cards you draw each turn. Normally 1.",
-    "extra": "Cards you draw on top of your normal draw, e.g. turn 3: 2 extra for a "
-    "draw-two spell.",
+    "draws": "Cards you draw each turn, as a normal rate. Normally 1.",
+    "draw_turns": "Use this when a turn is different. 'On turn 3 I draw 2 cards' means "
+    "you draw exactly 2 on turn 3, for example because of a draw-two spell. Other turns "
+    "use your normal rate. Listing turn 1 replaces the 'going first skips the draw' rule: "
+    "'On turn 1 I draw 1 card' means you draw 1 even when going first.",
     "mull_on": "Allow redrawing a bad opening hand (the London mulligan: draw 7 new "
     "cards, then put 1 on the bottom for each mulligan you have taken).",
     "keep": "Which opening hands you are happy to keep. A hand is kept if it fits any one "

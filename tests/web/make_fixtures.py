@@ -87,6 +87,14 @@ from mtgcalc_gui.help import EXAMPLES  # noqa: E402
 Json = dict[str, Any]
 
 
+def _random_draw_on(rng: random.Random) -> tuple[tuple[int, int], ...]:
+    """Exact draws on some turns, in turn order: turn 1 and zero-card turns included."""
+    if rng.random() < 0.5:
+        return ()
+    turns = sorted(rng.sample(range(1, 7), rng.randint(1, 3)))
+    return tuple((t, rng.choice([0, 1, 2, 3, 4])) for t in turns)
+
+
 def _form(deck: DeckSetup, play: PlaySetup, goal: Goal) -> Json:
     """The validated web setup (camelCase, as web/src/forms/model.ts defines it)."""
     return {
@@ -94,7 +102,11 @@ def _form(deck: DeckSetup, play: PlaySetup, goal: Goal) -> Json:
             "size": deck.size,
             "types": [{"name": t.name, "count": t.count, "also": list(t.also)} for t in deck.types],
         },
-        "play": {"goFirst": play.go_first, "drawsPerTurn": play.draws_per_turn},
+        "play": {
+            "goFirst": play.go_first,
+            "drawsPerTurn": play.draws_per_turn,
+            "drawOn": [{"turn": t, "cards": n} for t, n in play.draw_on_turns],
+        },
         "goal": {
             "groups": [
                 [
@@ -149,7 +161,11 @@ def _random_case(rng: random.Random, i: int) -> Json:
         types.append(CardType(n, count, also))
     offered = [*dict.fromkeys(x for t in types for x in (t.name, *t.also)), ANY_CARD]
     goal = _random_goal(rng, offered, 8, most=4)
-    play = PlaySetup(go_first=rng.random() < 0.5, draws_per_turn=rng.choice([1, 1, 1, 0, 2]))
+    play = PlaySetup(
+        go_first=rng.random() < 0.5,
+        draws_per_turn=rng.choice([1, 1, 1, 0, 2]),
+        draw_on_turns=_random_draw_on(rng),
+    )
     return _case(f"random {i}", DeckSetup(size, tuple(types)), play, goal)
 
 
@@ -169,6 +185,10 @@ def _form_case(name: str, deck: DeckSetup, play: PlaySetup, goal: Goal) -> Json:
             "decklist": deck.decklist,
             "goFirst": play.go_first,
             "drawsPerTurn": str(play.draws_per_turn),
+            "drawRows": [
+                {"id": f"d{i}", "turn": str(t), "cards": str(n)}
+                for i, (t, n) in enumerate(play.draw_on_turns)
+            ],
             "goal": [
                 {
                     "id": f"g{i}",
@@ -240,7 +260,7 @@ def _form_cases(rng: random.Random) -> list[Json]:
     for i in range(25):
         text, size = _decklist(rng)
         deck = DeckSetup(size, mode="decklist", decklist=text)
-        play = PlaySetup(go_first=rng.random() < 0.5)
+        play = PlaySetup(go_first=rng.random() < 0.5, draw_on_turns=_random_draw_on(rng))
         offered = ["land", "ramp", "draw", "creature", ANY_CARD]
         goal = _random_goal(rng, offered, 6)
         out.append(_form_case(f"decklist {i}", deck, play, goal))
@@ -273,7 +293,11 @@ def _question_cases(rng: random.Random) -> list[Json]:
             CardType("ramp", rng.randint(0, 10), ("land",)),
         )
         deck = DeckSetup(size, types)
-        play = PlaySetup(go_first=rng.random() < 0.5, draws_per_turn=rng.choice([1, 1, 2]))
+        play = PlaySetup(
+            go_first=rng.random() < 0.5,
+            draws_per_turn=rng.choice([1, 1, 2]),
+            draw_on_turns=_random_draw_on(rng),
+        )
         sc = build_scenario(deck, play, MulliganSetup())
         last = rng.randint(0, 6)
         lines = (

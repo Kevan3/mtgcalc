@@ -482,11 +482,11 @@ class PlayPanel(ttk.LabelFrame):
         tip(self.draws_box, "draws")
         row.pack(anchor="w", pady=(6, 0))
 
-        ttk.Label(self, text="Extra cards drawn on certain turns (optional)").pack(
+        ttk.Label(self, text="Turns where you draw a different number (optional)").pack(
             anchor="w", pady=(6, 0)
         )
-        self.extra = RowList(self, self._extra_row, "Add extra cards")
-        self.extra.pack(anchor="w")
+        self.draw_turns = RowList(self, self._draw_turn_row, "Add a turn")
+        self.draw_turns.pack(anchor="w")
 
         ttk.Separator(self).pack(fill="x", pady=8)
         self.mull_on = tk.BooleanVar(value=False)
@@ -535,16 +535,16 @@ class PlayPanel(ttk.LabelFrame):
         tip(f, "free")
         self._mull_changed()
 
-    def _extra_row(self, frame: ttk.Frame, values: tuple[str, ...] | None) -> list[Getter]:
-        turn, n = values or ("3", "1")
+    def _draw_turn_row(self, frame: ttk.Frame, values: tuple[str, ...] | None) -> list[Getter]:
+        turn, n = values or ("3", "2")
         ttk.Label(frame, text="On turn").pack(side="left")
         t, g1 = spin(frame, int(turn), 1, 20, 3)
         t.pack(side="left", padx=3)
-        ttk.Label(frame, text="draw").pack(side="left")
+        ttk.Label(frame, text="I draw").pack(side="left")
         c, g2 = spin(frame, int(n), 0, 10, 3)
         c.pack(side="left", padx=3)
-        ttk.Label(frame, text="extra").pack(side="left")
-        tip(frame, "extra")
+        ttk.Label(frame, text="cards").pack(side="left")
+        tip(frame, "draw_turns")
         return [g1, g2]
 
     def _keep_row(self, frame: ttk.Frame, values: tuple[str, ...] | None) -> list[Getter]:
@@ -574,11 +574,13 @@ class PlayPanel(ttk.LabelFrame):
 
     def value(self) -> tuple[PlaySetup, MulliganSetup]:
         """Step 2 as setups."""
-        extra = tuple(
-            (number(t, "extra cards: turn", 1), number(n, "extra cards"))
-            for t, n in self.extra.values()
+        draw_on_turns = tuple(
+            (number(t, "cards drawn on a turn: turn", 1), number(n, "cards drawn on a turn"))
+            for t, n in self.draw_turns.values()
         )
-        play = PlaySetup(self.first.get(), number(self.draws(), "cards drawn each turn"), extra)
+        play = PlaySetup(
+            self.first.get(), number(self.draws(), "cards drawn each turn"), draw_on_turns
+        )
         mull = MulliganSetup(
             enabled=self.mull_on.get(),
             keep=tuple(
@@ -602,7 +604,7 @@ class PlayPanel(ttk.LabelFrame):
         """Fill in step 2."""
         self.first.set(play.go_first)
         self.draws_box.set(str(play.draws_per_turn))
-        self.extra.set([(str(t), str(n)) for t, n in play.extra_draws])
+        self.draw_turns.set([(str(t), str(n)) for t, n in play.draw_on_turns])
         self.mull_on.set(mull.enabled)
         self.keep.set(
             [[(r.card_type, str(r.low), str(r.high)) for r in kind] for kind in mull.keep]
