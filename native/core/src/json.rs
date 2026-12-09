@@ -71,8 +71,25 @@ struct Request {
     /// the answer (`"one_fewer"`, null when the answer is the lowest count tried).
     #[serde(default)]
     one_fewer: bool,
+    /// With `optimize`: values worked out so far. The reply is the answer, or the points
+    /// still needed and the values computed meanwhile
+    /// (`{"type": "Need", "points": [[...], ...], "known": [{"point", "value"}, ...]}`).
+    #[serde(default)]
+    known: Option<Vec<KnownDto>>,
+    /// With `optimize`: work out these points' values instead
+    /// (`{"type": "Values", "values": [...]}`, in order).
+    #[serde(default)]
+    evaluate: Option<Vec<Vec<u64>>>,
     #[serde(default = "default_limit")]
     limit: usize,
+}
+
+/// A value an optimize request already has.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnownDto {
+    point: Vec<u64>,
+    value: FractionDto,
 }
 
 /// The question a request asks (port stage 3).
@@ -671,6 +688,48 @@ impl From<Error> for ErrorReply {
     }
 }
 
+/// The reply to an optimize request: an answer, what a shared search needs next, or
+/// values for it.
+fn optimize_reply(req: Request, problem: ProblemDto) -> Reply {
+    let problem = optimize_problem(problem)?;
+    if req.one_fewer && problem.variables.len() != 1 {
+        return Err(malformed("one_fewer needs exactly one variable"));
+    }
+    if let Some(points) = req.evaluate {
+        if req.one_fewer || req.known.is_some() {
+            return Err(malformed("evaluate takes only the problem (and a limit)"));
+        }
+        let values = optimizer::evaluate(&problem, &points, req.limit)?;
+        let values: Vec<Value> = values.iter().map(fraction_json).collect();
+        return Ok(json!({"type": "Values", "values": values}));
+    }
+    let known = req
+        .known
+        .map(|known| {
+            known
+                .into_iter()
+                .map(|k| Ok((k.point, fraction_of(k.value)?)))
+                .collect::<std::result::Result<_, ErrorReply>>()
+        })
+        .transpose()?;
+    match optimizer::solve(&problem, req.limit, req.one_fewer, known)? {
+        optimizer::Step::Need { points, known } => {
+            let known: Vec<Value> = known
+                .iter()
+                .map(|(point, v)| json!({"point": point, "value": fraction_json(v)}))
+                .collect();
+            Ok(json!({"type": "Need", "points": points, "known": known}))
+        }
+        optimizer::Step::Done(result, fewer) => {
+            let mut reply = optimize_result_json(&result);
+            if req.one_fewer {
+                reply["one_fewer"] = fewer.as_ref().map_or(Value::Null, fraction_json);
+            }
+            Ok(reply)
+        }
+    }
+}
+
 /// Answers a probability request (format in the module docs). Never panics on input.
 #[must_use]
 pub fn probability(request: &str) -> String {
@@ -689,8 +748,8 @@ fn answer(request: &str) -> Reply {
             "requests are limited to {MAX_REQUEST_BYTES} bytes"
         )));
     }
-    let req: Request = serde_json::from_str(request).map_err(|e| malformed(&e.to_string()))?;
-    if let Some(problem) = req.optimize {
+    let mut req: Request = serde_json::from_str(request).map_err(|e| malformed(&e.to_string()))?;
+    if let Some(problem) = req.optimize.take() {
         let alone = req.scenario.is_none()
             && req.decklist.is_none()
             && req.game.is_none()
@@ -704,21 +763,12 @@ fn answer(request: &str) -> Reply {
                 "an optimize request takes only the problem (and a limit)",
             ));
         }
-        let problem = optimize_problem(problem)?;
-        if req.one_fewer && problem.variables.len() != 1 {
-            return Err(malformed("one_fewer needs exactly one variable"));
-        }
-        let result = optimizer::optimize(&problem, req.limit)?;
-        let mut reply = optimize_result_json(&result);
-        if req.one_fewer {
-            let chosen = result.counts.first().map_or(0, |(_, c)| *c);
-            let fewer = optimizer::one_fewer(&problem, chosen, req.limit)?;
-            reply["one_fewer"] = fewer.as_ref().map_or(Value::Null, fraction_json);
-        }
-        return Ok(reply);
+        return optimize_reply(req, problem);
     }
-    if req.one_fewer {
-        return Err(malformed("one_fewer goes with an optimize request"));
+    if req.one_fewer || req.known.is_some() || req.evaluate.is_some() {
+        return Err(malformed(
+            "one_fewer, known and evaluate go with an optimize request",
+        ));
     }
     let sc = match (req.scenario, req.decklist) {
         (Some(s), None) if req.game.is_none() && req.mulligan.is_none() => scenario(s)?,

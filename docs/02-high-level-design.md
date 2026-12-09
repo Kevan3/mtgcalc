@@ -112,7 +112,9 @@ All three reductions (merging, retirement, early resolution) are exact. Each one
 
 Both return bit-identical integers. The native engine:
 - runs in `u128` and transparently re-runs in `BigUint` if a value would overflow;
-- releases the GIL, which lets the optimizer evaluate candidates on several threads.
+- releases the GIL, so callers may run it on several threads.
+
+With the native engine installed, the optimizer runs its whole search in Rust (LLD §6.3), with the same answers as the Python search.
 
 Queries beyond its limits (more than 64 predicate bits or more than 32 atoms) fall back to Python. `MTGCALC_ENGINE=python` forces the reference engine.
 
@@ -188,6 +190,7 @@ The web app runs the calculator entirely in the browser:
 - **The JSON boundary** is Python's `to_dict` format. The conformance suite sends the same JSON to Python and to Rust and compares the answers.
 - **`web/src/forms`** ports `mtgcalc_gui.forms`: player concepts become a request, and answers become sentences. Percentages are rounded from the exact fraction.
 - **Live updates:** a debounced, latest-wins scheduler in front of a Web Worker. Stale replies are dropped, and a calculation that blocks a newer question for 1 s is ended by restarting the worker.
+- **Shared searches:** "How many should I play?" is shared between up to eight workers (one per processor). The first worker runs the search; whenever it reaches a batch of decks it has not worked out, it names them, every worker works out a piece, and the search runs again with their values. The answer is exactly the one-worker answer (LLD §11.2, §11.3).
 - **Problems** are shown next to the field once the player pauses or leaves it. The last good answer stays on screen, marked out of date.
 - **Static hosting:** GitHub Pages, built by `.github/workflows/pages.yml`. No server, no data leaves the browser.
 

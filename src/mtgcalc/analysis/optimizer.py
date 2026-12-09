@@ -16,7 +16,8 @@ total (so ``min_total`` can binary-search the total).
 
 from __future__ import annotations
 
-import os
+import json
+import re
 import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -27,8 +28,13 @@ from typing import Literal
 from mtgcalc.analysis.evaluation import exact_values
 from mtgcalc.analysis.prepare import prepare
 from mtgcalc.engine.base import DEFAULT_LIMIT
-from mtgcalc.engine.select import native_available
-from mtgcalc.errors import InfeasibleError, ValidationError
+from mtgcalc.engine.select import native_available, native_module
+from mtgcalc.errors import (
+    InfeasibleError,
+    MtgCalcError,
+    StateSpaceTooLargeError,
+    ValidationError,
+)
 from mtgcalc.model.conditions import (
     And,
     Assignable,
@@ -50,6 +56,7 @@ from mtgcalc.model.mulligan import MulliganConfig
 from mtgcalc.model.results import Counts, OptimizeResult
 from mtgcalc.model.scenario import Scenario
 from mtgcalc.model.selectors import matches
+from mtgcalc.model.serialization import from_dict, to_dict
 
 Objective = Literal["min_count", "max_probability", "min_total"]
 Point = tuple[int, ...]
@@ -327,9 +334,9 @@ def optimize(
         prep = prepare(scenario, {"p": problem.query.condition}, turn=problem.query.turn)
         return exact_values(prep, limit=limit)["p"]
 
-    workers = problem.workers
-    if workers is None:
-        workers = (os.cpu_count() or 1) if evaluate is None and native_available() else 1
+    if evaluate is None and problem.workers is None and native_available():
+        return _native_optimize(problem, limit)
+    workers = problem.workers or 1
     if sum(v.lo for v in problem.variables) > problem.max_total:
         raise InfeasibleError("the variables' lower bounds already exceed the cap")
 
@@ -354,6 +361,29 @@ def optimize(
         evaluations=len(f.memo),
         frontier=tuple((labelled(c), p) for c, p in ranked),
     )
+
+
+def _native_optimize(problem: OptimizeProblem, limit: int) -> OptimizeResult:
+    """The same search in Rust, which gives exactly what ``workers=1`` gives here (the
+    conformance tests check it). It builds and evaluates every deck without Python, so it
+    is faster than Python driving the native engine, even on many threads."""
+    module = native_module()
+    assert module is not None
+    request = json.dumps({"optimize": to_dict(problem), "limit": limit})
+    reply = json.loads(module.probability_json(request))
+    if reply.get("type") != "Error":
+        result = from_dict(reply)
+        assert isinstance(result, OptimizeResult)
+        return result
+    kind, message = reply["kind"], reply["message"]
+    if kind == "infeasible":
+        raise InfeasibleError(message)
+    if kind == "validation":
+        raise ValidationError(reply["field"], message)
+    if kind == "too_large":
+        states = re.search(r"\d+", message)
+        raise StateSpaceTooLargeError(int(states.group()) if states else limit, limit)
+    raise MtgCalcError(message)
 
 
 def _all_monotone(problem: OptimizeProblem) -> bool:

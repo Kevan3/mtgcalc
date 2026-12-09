@@ -177,10 +177,14 @@ pub(crate) type Dist<W> = FxHashMap<Key, W>;
 
 /// Adds `w` to the weight of `key`.
 pub(crate) fn insert<W: Weight>(dist: &mut Dist<W>, key: Key, w: W) -> Result<()> {
-    match dist.get_mut(&key) {
-        Some(existing) => *existing = add(existing, &w)?,
-        None => {
-            dist.insert(key, w);
+    use std::collections::hash_map::Entry;
+    match dist.entry(key) {
+        Entry::Occupied(mut e) => {
+            let sum = add(e.get(), &w)?;
+            *e.get_mut() = sum;
+        }
+        Entry::Vacant(e) => {
+            e.insert(w);
         }
     }
     Ok(())
@@ -188,6 +192,34 @@ pub(crate) fn insert<W: Weight>(dist: &mut Dist<W>, key: Key, w: W) -> Result<()
 
 /// Ways to draw a batch: `(atom counts drawn, number of such subsets)`.
 pub(crate) type Draws<W> = Vec<(Vec<u16>, W)>;
+
+/// The ways to draw a batch, keyed by the cards left in each atom, then the pool and the
+/// batch size. The ways depend only on that key, so one cache can serve any number of
+/// DPs: every checkpoint, every mulligan depth, and every deck the optimizer tries.
+pub(crate) type DrawCache<W> = FxHashMap<Vec<u32>, Draws<W>>;
+
+/// Most keys a [`DrawCache`] holds. Each is a short list (one turn's draw), so this
+/// bounds the memory of a long search to tens of megabytes.
+const DRAW_CACHE_LIMIT: usize = 20_000;
+
+/// The ways to draw for `key` (cards left per atom, pool, batch size), computed once.
+pub(crate) fn ways<'c, W: Weight>(
+    cache: &'c mut DrawCache<W>,
+    binom: &Binom<W>,
+    key: &[u32],
+) -> Result<&'c Draws<W>> {
+    if !cache.contains_key(key) {
+        let [rem @ .., pool, batch] = key else {
+            return Err(invalid("a draw key needs the pool and the batch size"));
+        };
+        let draws = transitions(binom, rem, *pool, *batch)?;
+        if cache.len() >= DRAW_CACHE_LIMIT {
+            cache.clear(); // bounds the memory of a long search; the cache refills quickly
+        }
+        cache.insert(key.to_vec(), draws);
+    }
+    Ok(&cache[key])
+}
 
 /// Depth-first enumeration state for [`transitions`].
 struct DrawEnumerator<'a, W> {
@@ -271,6 +303,16 @@ pub(crate) fn opening<W: Weight>(q: &Query, binom: &Binom<W>) -> Result<(Dist<W>
 /// `opts.limit` states are live, [`Error::Overflow`] when `W` is too small (use
 /// [`crate::api::run`] for automatic big-integer fallback).
 pub fn run<W: Weight>(q: &Query, start: Option<&Start>, opts: &Options) -> Result<Output<W>> {
+    run_with(q, start, opts, &mut DrawCache::default())
+}
+
+/// [`run`], remembering the ways to draw in `draws` (see [`DrawCache`]).
+pub(crate) fn run_with<W: Weight>(
+    q: &Query,
+    start: Option<&Start>,
+    opts: &Options,
+    draws: &mut DrawCache<W>,
+) -> Result<Output<W>> {
     q.validate()?;
     let m = q.counts.len();
     let removed = start.map_or(q.hand_size, |s| s.removed);
@@ -300,19 +342,20 @@ pub fn run<W: Weight>(q: &Query, start: Option<&Start>, opts: &Options) -> Resul
             (dist, from_big(&s.denominator)?)
         }
     };
-    dp(q, &binom, dist, denominator, removed, opts)
+    dp(q, &binom, draws, dist, denominator, removed, opts)
 }
 
 /// The DP proper (MATH §5). `q` must already be validated.
 pub(crate) fn dp<W: Weight>(
     q: &Query,
     binom: &Binom<W>,
+    draws: &mut DrawCache<W>,
     dist: Dist<W>,
     denominator: W,
     removed: u32,
     opts: &Options,
 ) -> Result<Output<W>> {
-    let mut run = Run::new(q, binom, opts, dist, denominator, removed)?;
+    let mut run = Run::new(q, binom, opts, draws, dist, denominator, removed)?;
     for checkpoint in 0..q.batches.len() {
         let batch = q.batches[checkpoint];
         if checkpoint > 0 && batch > 0 {
@@ -334,6 +377,7 @@ struct Run<'a, W> {
     q: &'a Query,
     binom: &'a Binom<W>,
     opts: &'a Options,
+    draws: &'a mut DrawCache<W>,
     dist: Dist<W>,
     denominator: W,
     /// Cards taken from the top of the library so far.
@@ -355,6 +399,7 @@ impl<'a, W: Weight> Run<'a, W> {
         q: &'a Query,
         binom: &'a Binom<W>,
         opts: &'a Options,
+        draws: &'a mut DrawCache<W>,
         dist: Dist<W>,
         denominator: W,
         removed: u32,
@@ -378,6 +423,7 @@ impl<'a, W: Weight> Run<'a, W> {
             q,
             binom,
             opts,
+            draws,
             dist,
             denominator,
             removed,
@@ -398,22 +444,20 @@ impl<'a, W: Weight> Run<'a, W> {
     /// numerators of the remaining library (MATH §5.1).
     fn draw(&mut self, batch: u32) -> Result<()> {
         let atoms = self.atoms();
-        let mut cache: FxHashMap<(Vec<u32>, u32), Draws<W>> = FxHashMap::default();
+        // The cache key (see `DrawCache`), reused so that a cache hit allocates nothing.
+        let mut rem: Vec<u32> = vec![0; atoms + 2];
+        rem[atoms + 1] = batch;
         let mut next: Dist<W> = FxHashMap::default();
         next.reserve(self.dist.len() * 2);
         for (key, weight) in &self.dist {
             let (seen, bottomed) = key.counts.split_at(atoms);
-            let rem: Vec<u32> = (0..atoms)
-                .map(|i| self.counts_left[i] - u32::from(seen[i]) - u32::from(bottomed[i]))
-                .collect();
+            for i in 0..atoms {
+                rem[i] = self.counts_left[i] - u32::from(seen[i]) - u32::from(bottomed[i]);
+            }
             let taken: u32 = key.counts.iter().map(|&x| u32::from(x)).sum();
             let pool_rem = self.pool - (self.removed - taken);
-            let cache_key = (rem, pool_rem);
-            if !cache.contains_key(&cache_key) {
-                let draws = transitions(self.binom, &cache_key.0, pool_rem, batch)?;
-                cache.insert(cache_key.clone(), draws);
-            }
-            for (drawn, ways) in &cache[&cache_key] {
+            rem[atoms] = pool_rem;
+            for (drawn, ways) in ways(self.draws, self.binom, &rem)? {
                 let mut counts = key.counts.clone();
                 for (slot, &x) in counts.iter_mut().zip(drawn) {
                     *slot += x;
@@ -509,27 +553,34 @@ impl<'a, W: Weight> Run<'a, W> {
         } else {
             (1u64 << n_known) - 1
         };
-        let mut kept: Dist<W> = FxHashMap::default();
-        for (key, weight) in self.dist.drain() {
-            let verdicts: Option<Vec<bool>> = self
-                .q
-                .outputs
-                .iter()
-                .map(|p| p.eval3(key.bits, known))
-                .collect();
-            match verdicts {
-                None => insert(&mut kept, key, weight)?,
-                Some(verdicts) => {
-                    for (slot, holds) in self.resolved.iter_mut().zip(verdicts) {
-                        if holds {
-                            *slot = add(slot, &mul(&weight, &self.future_den[checkpoint])?)?;
+        // Decided states leave in place; the others keep their keys, so nothing is rehashed.
+        // The resolved sums only grow, so whether one overflows does not depend on order.
+        let outputs = &self.q.outputs;
+        let scale = &self.future_den[checkpoint];
+        let resolved = &mut self.resolved;
+        let mut verdicts: Vec<bool> = Vec::with_capacity(outputs.len());
+        let mut failed: Option<Error> = None;
+        self.dist.retain(|key, weight| {
+            verdicts.clear();
+            for p in outputs {
+                match p.eval3(key.bits, known) {
+                    Some(v) => verdicts.push(v),
+                    None => return true,
+                }
+            }
+            for (slot, &holds) in resolved.iter_mut().zip(&verdicts) {
+                if holds {
+                    match mul(weight, scale).and_then(|x| add(slot, &x)) {
+                        Ok(sum) => *slot = sum,
+                        Err(e) => {
+                            failed.get_or_insert(e);
                         }
                     }
                 }
             }
-        }
-        self.dist = kept;
-        Ok(())
+            false
+        });
+        failed.map_or(Ok(()), Err)
     }
 
     /// Folds atoms that no later checkpoint reads into the pool (exact; MATH §5.3).
@@ -611,6 +662,22 @@ pub(crate) mod tests {
 
     fn binom_u(n: u128, k: u128) -> u128 {
         (0..k).fold(1, |acc, i| acc * (n - i) / (i + 1))
+    }
+
+    /// The draw cache gives the same lists as computing them, and empties itself when full.
+    #[test]
+    fn the_draw_cache_is_exact_and_bounded() {
+        let binom = Binom::<u128>::new(60, 7);
+        let mut cache: DrawCache<u128> = DrawCache::default();
+        for i in 0..DRAW_CACHE_LIMIT as u32 {
+            cache.insert(vec![i, 0, 0], Vec::new());
+        }
+        let expected = transitions(&binom, &[4], 56, 2).unwrap();
+        assert_eq!(ways(&mut cache, &binom, &[4, 56, 2]).unwrap(), &expected);
+        assert_eq!(cache.len(), 1); // emptied, then filled with the new key
+        assert_eq!(ways(&mut cache, &binom, &[4, 56, 2]).unwrap(), &expected);
+        assert_eq!(cache.len(), 1); // a hit adds nothing
+        assert!(ways(&mut cache, &binom, &[4]).is_err()); // no pool and batch size
     }
 
     /// Reference A1 (MATH §12): P(at least 1 of 4 copies in 7 of 60).

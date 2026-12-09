@@ -65,6 +65,10 @@ impl Policy {
         if n > in_hand {
             return Err(invalid("cannot bottom more cards than are in hand"));
         }
+        if n <= pool_in_hand {
+            // Untracked cards go first, and there are enough of them.
+            return Ok(vec![0; hand.len()]);
+        }
         let mut protected = vec![0u32; hand.len()];
         let mut log: Vec<(usize, u32)> = Vec::new();
         for ((mask, quota), order) in self.rules.iter().zip(&self.protect_order) {

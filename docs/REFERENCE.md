@@ -240,7 +240,7 @@ How each objective searches:
 - **`max_probability`:** when monotone, the best answer always uses the whole cap, so only splits that add up to the cap are tried. Otherwise every split within the cap is tried, or a local search is used when there are more than `exhaustive_limit` (5000) candidates.
 - **`min_total`:** when monotone, binary search over the total; otherwise totals in increasing order.
 
-`workers=` sets how many candidates are evaluated in parallel. It defaults to the number of CPUs when the native engine is installed (it releases the GIL), and to 1 otherwise. MATH §10 has the proofs.
+When the native engine is installed, `optimize` runs the whole search in Rust, with the same answer as the Python search. `workers=` instead keeps the search in Python and sets how many candidates it evaluates in parallel (without the native engine the default is 1). MATH §10 has the proofs.
 
 ### 5.7 Engines and speed
 

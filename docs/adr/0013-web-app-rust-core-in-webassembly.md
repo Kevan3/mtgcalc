@@ -75,6 +75,7 @@ Monte Carlo is not ported. In the browser, a question beyond the exact engine's 
   - it keeps at most one request waiting, always the newest;
   - it numbers requests and ignores any answer that is no longer the newest;
   - it ends a superseded calculation that has run for more than 1 s by restarting the worker (WebAssembly calls cannot be interrupted).
+- **"How many should I play?" is shared between workers** (added 2026-12, one per processor, up to eight). The search stays single-threaded and deterministic: it stops at each batch of decks it would check, other workers check them, and it runs again with their values, so answers are identical to one worker's. WebAssembly threads (shared memory) were not used: they need cross-origin isolation headers, which GitHub Pages cannot send.
 - **While the form is invalid or a newer answer is on its way,** the last good answer stays on screen, marked as out of date. Half-typed input is never shown as an error while the user is still typing in that field.
 
 ### 6. Build and deployment

@@ -8,7 +8,7 @@
 
 use num_bigint::BigUint;
 
-use crate::api;
+use crate::api::{self, DrawMemory};
 use crate::binom::Binom;
 use crate::compile::{build_plan, compile_query, CompileRequest, CompiledQuery};
 use crate::engine::Options;
@@ -138,37 +138,34 @@ fn plan_of(prep: &Prepared) -> Result<&MulliganPlan> {
 /// # Errors
 /// A validation error without a mulligan plan; engine errors.
 pub fn run_mulligan(prep: &Prepared, limit: usize) -> Result<MulliganOutcome> {
+    run_mulligan_with(prep, limit, &mut DrawMemory::default())
+}
+
+fn run_mulligan_with(
+    prep: &Prepared,
+    limit: usize,
+    memory: &mut DrawMemory,
+) -> Result<MulliganOutcome> {
     let plan = plan_of(prep)?;
     let n = prep.names.len();
-    let depths: Vec<DepthOutcome> = api::mulligan_depths(&prep.cq.query, plan, &options(limit))?
-        .into_iter()
-        .enumerate()
-        .map(|(m, d)| {
-            let frac = |x: &BigUint| Fraction::new(x.clone(), d.denominator.clone());
-            DepthOutcome {
-                depth: m as u64,
-                hand_size: u64::from(plan.draw - plan.bottoms[m]),
-                p_keep: Fraction::new(d.keep_weight.clone(), d.hands_total.clone()),
-                forced: d.outputs[..n].iter().map(frac).collect(),
-                with_keep: d.outputs[n..].iter().map(frac).collect(),
-            }
-        })
-        .collect();
-    let mut reach = vec![Fraction::one()];
-    for d in &depths[..depths.len().saturating_sub(1)] {
-        let last = reach.last().cloned().unwrap_or_else(Fraction::one);
-        reach.push(last.mul(&d.p_keep.complement()));
-    }
-    let strategy = (0..n)
-        .map(|i| {
-            depths
-                .iter()
-                .zip(&reach)
-                .fold(Fraction::zero(), |acc, (d, r)| {
-                    acc.add(&r.mul(&d.with_keep[i]))
-                })
-        })
-        .collect();
+    let depths: Vec<DepthOutcome> =
+        api::mulligan_depths_with(&prep.cq.query, plan, &options(limit), memory)?
+            .into_iter()
+            .enumerate()
+            .map(|(m, d)| {
+                let frac = |x: &BigUint| Fraction::new(x.clone(), d.denominator.clone());
+                DepthOutcome {
+                    depth: m as u64,
+                    hand_size: u64::from(plan.draw - plan.bottoms[m]),
+                    p_keep: Fraction::new(d.keep_weight.clone(), d.hands_total.clone()),
+                    forced: d.outputs[..n].iter().map(frac).collect(),
+                    with_keep: d.outputs[n..].iter().map(frac).collect(),
+                }
+            })
+            .collect();
+    let p_keep: Vec<&Fraction> = depths.iter().map(|d| &d.p_keep).collect();
+    let with_keep: Vec<&[Fraction]> = depths.iter().map(|d| d.with_keep.as_slice()).collect();
+    let (reach, strategy) = combine(&p_keep, &with_keep, n);
     Ok(MulliganOutcome {
         depths,
         reach,
@@ -176,15 +173,77 @@ pub fn run_mulligan(prep: &Prepared, limit: usize) -> Result<MulliganOutcome> {
     })
 }
 
+/// P(reach each depth) and P(output) under the strategy, per output (law of total
+/// probability, MATH §9.3), from each depth's P(keep) and P(output and kept).
+fn combine(
+    p_keep: &[&Fraction],
+    with_keep: &[&[Fraction]],
+    n: usize,
+) -> (Vec<Fraction>, Vec<Fraction>) {
+    let mut reach = vec![Fraction::one()];
+    for p in &p_keep[..p_keep.len().saturating_sub(1)] {
+        let last = reach.last().cloned().unwrap_or_else(Fraction::one);
+        reach.push(last.mul(&p.complement()));
+    }
+    let strategy = (0..n)
+        .map(|i| {
+            with_keep
+                .iter()
+                .zip(&reach)
+                .fold(Fraction::zero(), |acc, (w, r)| acc.add(&r.mul(&w[i])))
+        })
+        .collect();
+    (reach, strategy)
+}
+
+/// P(output) under the strategy only (what [`exact_values`] needs). The "always keep"
+/// outputs are dropped, so a hand that is mulliganed is settled as soon as it is drawn
+/// instead of being followed through every turn.
+fn strategy_only(prep: &Prepared, limit: usize, memory: &mut DrawMemory) -> Result<Vec<Fraction>> {
+    let plan = plan_of(prep)?;
+    let n = prep.names.len();
+    let mut query = prep.cq.query.clone();
+    query.outputs.drain(..n);
+    let depths = api::mulligan_depths_with(&query, plan, &options(limit), memory)?;
+    let p_keep: Vec<Fraction> = depths
+        .iter()
+        .map(|d| Fraction::new(d.keep_weight.clone(), d.hands_total.clone()))
+        .collect();
+    let with_keep: Vec<Vec<Fraction>> = depths
+        .iter()
+        .map(|d| {
+            d.outputs
+                .iter()
+                .map(|x| Fraction::new(x.clone(), d.denominator.clone()))
+                .collect()
+        })
+        .collect();
+    let p_keep: Vec<&Fraction> = p_keep.iter().collect();
+    let with_keep: Vec<&[Fraction]> = with_keep.iter().map(Vec::as_slice).collect();
+    Ok(combine(&p_keep, &with_keep, n).1)
+}
+
 /// Python's `exact_values`: P(output) for every output (strategy-level with mulligans).
 ///
 /// # Errors
 /// Engine errors.
 pub fn exact_values(prep: &Prepared, limit: usize) -> Result<Vec<Fraction>> {
+    exact_values_with(prep, limit, &mut DrawMemory::default())
+}
+
+/// [`exact_values`], remembering the ways to draw in `memory` (for repeated questions).
+///
+/// # Errors
+/// Engine errors.
+pub fn exact_values_with(
+    prep: &Prepared,
+    limit: usize,
+    memory: &mut DrawMemory,
+) -> Result<Vec<Fraction>> {
     if prep.plan.is_some() {
-        return Ok(run_mulligan(prep, limit)?.strategy);
+        return strategy_only(prep, limit, memory);
     }
-    let out = api::run(&prep.cq.query, None, &options(limit))?;
+    let out = api::run_with(&prep.cq.query, None, &options(limit), memory)?;
     let denominator = out.denominator;
     Ok(out
         .outputs
@@ -443,6 +502,37 @@ mod tests {
             best.rows.last().unwrap().continuation_value,
             Fraction::zero()
         );
+    }
+
+    /// `exact_values` takes a shortcut with mulligans (only the "and kept" outputs, and
+    /// a draw memory); it must equal the full computation's strategy exactly.
+    #[test]
+    fn the_strategy_shortcut_matches_the_full_computation() {
+        let later = Condition::at(
+            3,
+            Condition::compare(Selector::tag("x").unwrap(), Op::Ge, 2).unwrap(),
+        )
+        .unwrap();
+        let mut memory = DrawMemory::default();
+        for (m, keep) in [
+            (1, at_least_one()),
+            (2, Condition::constant(true)),
+            (3, at_least_one()),
+        ] {
+            let sc = scenario(m, keep);
+            let outputs = [
+                ("a".to_owned(), at_least_one()),
+                ("b".to_owned(), later.clone()),
+            ];
+            let prep = prepare(&sc, &outputs, 0, &[]).unwrap();
+            let full = run_mulligan(&prep, 2_000_000).unwrap().strategy;
+            assert_eq!(exact_values(&prep, 2_000_000).unwrap(), full);
+            // One memory shared by different questions gives the same answers.
+            assert_eq!(
+                exact_values_with(&prep, 2_000_000, &mut memory).unwrap(),
+                full
+            );
+        }
     }
 
     #[test]

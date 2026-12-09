@@ -2,13 +2,19 @@
 //! FR-50 – FR-54, MATH §10), single-threaded (Python's thread batching only changes
 //! timing; with one worker it evaluates exactly the same points in the same order).
 //!
+//! The web app shares the work between several workers with [`solve`]: given the values
+//! worked out so far, the search either finishes or stops at the next batch of points it
+//! would evaluate and names the missing ones ([`Step::Need`]); [`evaluate`] works them
+//! out anywhere. The answer is the same as [`optimize`]'s, evaluation count included.
+//!
 //! Vocabulary: a *point* assigns a count to every variable; the *cap* is the most cards
 //! the variables may use together; a *slice* is every point with one total; *monotone*
 //! means adding a copy of a variable (removing a filler card) never lowers P.
 
 use std::collections::HashMap;
 
-use crate::analysis::{exact_values, prepare};
+use crate::analysis::{exact_values_with, prepare};
+use crate::api::DrawMemory;
 use crate::error::{validation, Error, Result};
 use crate::model::conditions::Cond;
 use crate::model::deck::Card;
@@ -158,9 +164,26 @@ pub fn validate(p: &OptimizeProblem, workers: Option<i64>, budget: Option<i64>) 
 }
 
 /// The cards being searched over were refused (Python's `InfeasibleError`).
-fn infeasible(why: impl Into<String>) -> Error {
-    Error::Infeasible(why.into())
+fn infeasible<E: From<Error>>(why: impl Into<String>) -> E {
+    Error::Infeasible(why.into()).into()
 }
+
+/// Why a search stopped early.
+#[derive(Debug)]
+enum Halt {
+    Failed(Error),
+    /// Values to work out before the search can go on (asking searches only).
+    Need(Vec<Point>),
+}
+
+impl From<Error> for Halt {
+    fn from(e: Error) -> Self {
+        Halt::Failed(e)
+    }
+}
+
+/// A search step's result.
+type Run<T> = std::result::Result<T, Halt>;
 
 /// Python's `f"{float(p):.2%}"`, from the exact value (ties to even).
 fn percent2(p: &Fraction) -> String {
@@ -178,7 +201,8 @@ fn percent2(p: &Fraction) -> String {
     format!("{whole}.{frac:0>2}%")
 }
 
-type Point = Vec<u64>;
+/// A count for every variable, in order.
+pub type Point = Vec<u64>;
 
 impl OptimizeProblem {
     /// The cap: the room left after the fixed categories, further limited by the budget.
@@ -388,14 +412,71 @@ fn better(a: (&Point, &Fraction), b: (&Point, &Fraction)) -> bool {
 struct Memo<'a> {
     problem: &'a OptimizeProblem,
     limit: usize,
+    /// The points the search has used, with their values: the evaluation count and the
+    /// frontier come from here.
     values: HashMap<Point, Fraction>,
+    /// Values worked out elsewhere, taken before computing.
+    known: HashMap<Point, Fraction>,
+    /// Stop with [`Halt::Need`] instead of computing a batch with missing values (a
+    /// lone missing value is computed: sharing it would gain nothing).
+    ask: bool,
+    /// The values an asking search computed.
+    fresh: Vec<(Point, Fraction)>,
+    /// Ways to draw, shared by every point (they overlap a lot between nearby decks).
+    draws: DrawMemory,
 }
 
-impl Memo<'_> {
-    fn eval(&mut self, point: &Point) -> Result<Fraction> {
+impl<'a> Memo<'a> {
+    fn new(problem: &'a OptimizeProblem, limit: usize) -> Self {
+        Memo {
+            problem,
+            limit,
+            values: HashMap::new(),
+            known: HashMap::new(),
+            ask: false,
+            fresh: Vec::new(),
+            draws: DrawMemory::default(),
+        }
+    }
+
+    /// Called before evaluating every point of `batch`: an asking search stops here and
+    /// names the points it does not have yet, if there are several, so they can be worked
+    /// out together.
+    fn need(&self, batch: &[Point]) -> Run<()> {
+        if !self.ask {
+            return Ok(());
+        }
+        let missing: Vec<Point> = batch
+            .iter()
+            .filter(|p| !self.values.contains_key(*p) && !self.known.contains_key(*p))
+            .cloned()
+            .collect();
+        if missing.len() < 2 {
+            Ok(())
+        } else {
+            Err(Halt::Need(missing))
+        }
+    }
+
+    fn eval(&mut self, point: &Point) -> Run<Fraction> {
         if let Some(p) = self.values.get(point) {
             return Ok(p.clone());
         }
+        let p = if let Some(p) = self.known.remove(point) {
+            p
+        } else {
+            let p = self.compute(point)?;
+            if self.ask {
+                self.fresh.push((point.clone(), p.clone()));
+            }
+            p
+        };
+        self.values.insert(point.clone(), p.clone());
+        Ok(p)
+    }
+
+    /// P(point), worked out here.
+    fn compute(&mut self, point: &[u64]) -> Result<Fraction> {
         let pr = self.problem;
         let scenario = Scenario {
             deck: pr.deck(point)?,
@@ -408,16 +489,15 @@ impl Memo<'_> {
             pr.query.turn,
             &[],
         )?;
-        let p = exact_values(&prep, self.limit)?
+        exact_values_with(&prep, self.limit, &mut self.draws)?
             .into_iter()
             .next()
-            .ok_or_else(|| Error::Invalid("no output".into()))?;
-        self.values.insert(point.clone(), p.clone());
-        Ok(p)
+            .ok_or_else(|| Error::Invalid("no output".into()))
     }
 
     /// The first point with the highest value (Python's `max(..., key=value)`).
-    fn best_of(&mut self, moves: &[Point]) -> Result<Option<(Point, Fraction)>> {
+    fn best_of(&mut self, moves: &[Point]) -> Run<Option<(Point, Fraction)>> {
+        self.need(moves)?;
         let mut best: Option<(Point, Fraction)> = None;
         for m in moves {
             let v = self.eval(m)?;
@@ -444,31 +524,19 @@ pub struct OptimizeResult {
     pub frontier: Vec<(Vec<(String, u64)>, Fraction)>,
 }
 
-/// The chance with one card fewer than `chosen` of the only variable (the desktop app's
-/// `_one_fewer`): `None` when `chosen` is already the lowest count tried.
-///
-/// # Errors
-/// [`Error::Invalid`] unless the problem has exactly one variable; engine errors.
-pub fn one_fewer(problem: &OptimizeProblem, chosen: u64, limit: usize) -> Result<Option<Fraction>> {
-    let [var] = problem.variables.as_slice() else {
-        return Err(Error::Invalid(
-            "one fewer needs exactly one variable".to_owned(),
-        ));
-    };
-    if chosen <= var.lo {
-        return Ok(None);
-    }
-    let smaller = OptimizeProblem {
-        variables: vec![Variable {
-            lo: chosen - 1,
-            hi: chosen - 1,
-            ..var.clone()
-        }],
-        objective: Objective::MaxProbability,
-        target: None,
-        ..problem.clone()
-    };
-    Ok(Some(optimize(&smaller, limit)?.probability))
+/// Where [`solve`] got to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The answer, and the chance with one card fewer if asked for (`None` when the
+    /// answer is already the lowest count tried).
+    Done(OptimizeResult, Option<Fraction>),
+    /// The search needs more values before it can go on.
+    Need {
+        /// The values to work out, with [`evaluate`].
+        points: Vec<Point>,
+        /// The values computed here.
+        known: Vec<(Point, Fraction)>,
+    },
 }
 
 /// Solves `problem` (Python's `optimize` with one worker).
@@ -477,20 +545,100 @@ pub fn one_fewer(problem: &OptimizeProblem, chosen: u64, limit: usize) -> Result
 /// [`Error::Infeasible`] when no assignment can work (Python's messages); validation and
 /// engine errors.
 pub fn optimize(problem: &OptimizeProblem, limit: usize) -> Result<OptimizeResult> {
+    match solve(problem, limit, false, None)? {
+        Step::Done(result, _) => Ok(result),
+        Step::Need { .. } => Err(Error::Invalid("a search that computes never asks".into())),
+    }
+}
+
+/// Solves `problem` like [`optimize`], with `known` values worked out elsewhere.
+///
+/// Without `known` every value is computed here and the step is always [`Step::Done`].
+/// With `known` the search stops at the first batch with several values it does not have
+/// and returns [`Step::Need`] (lone values it computes). Calling again with the batch's
+/// values added (from [`evaluate`]) and the computed ones carries on; the final answer
+/// is [`optimize`]'s, whatever extra values `known` holds. Known values are trusted, not
+/// checked.
+///
+/// With `one_fewer` the step also gives the chance with one card fewer than the answer
+/// (the desktop app's `_one_fewer`).
+///
+/// # Errors
+/// As [`optimize`]; [`Error::Invalid`] for `one_fewer` without exactly one variable.
+pub fn solve(
+    problem: &OptimizeProblem,
+    limit: usize,
+    one_fewer: bool,
+    known: Option<Vec<(Point, Fraction)>>,
+) -> Result<Step> {
+    if one_fewer && problem.variables.len() != 1 {
+        return Err(Error::Invalid(
+            "one fewer needs exactly one variable".to_owned(),
+        ));
+    }
+    let mut f = Memo::new(problem, limit);
+    if let Some(known) = known {
+        f.known = known.into_iter().collect();
+        f.ask = true;
+    }
+    let step = search(problem, &mut f).and_then(|result| {
+        let fewer = match (result.counts.as_slice(), problem.variables.as_slice()) {
+            ([(_, chosen)], [var]) if one_fewer && *chosen > var.lo => {
+                Some(f.eval(&vec![chosen - 1])?)
+            }
+            _ => None,
+        };
+        Ok(Step::Done(result, fewer))
+    });
+    match step {
+        Ok(step) => Ok(step),
+        Err(Halt::Need(points)) => Ok(Step::Need {
+            points,
+            known: f.fresh,
+        }),
+        Err(Halt::Failed(e)) => Err(e),
+    }
+}
+
+/// The value of each point, in order: what [`Step::Need`] asks for.
+///
+/// # Errors
+/// A validation error for a point outside the variables' bounds; engine errors (the
+/// first failing point's).
+pub fn evaluate(
+    problem: &OptimizeProblem,
+    points: &[Point],
+    limit: usize,
+) -> Result<Vec<Fraction>> {
+    let vs = &problem.variables;
+    for point in points {
+        let fits = point.len() == vs.len()
+            && point
+                .iter()
+                .zip(vs)
+                .all(|(&c, v)| (v.lo..=v.hi).contains(&c));
+        if !fits {
+            return Err(validation(
+                "evaluate",
+                format!("{point:?} is not a count for each variable within its bounds"),
+            ));
+        }
+    }
+    let mut f = Memo::new(problem, limit);
+    points.iter().map(|p| f.compute(p)).collect()
+}
+
+/// The search proper, on `f`.
+fn search(problem: &OptimizeProblem, f: &mut Memo<'_>) -> Run<OptimizeResult> {
     if problem.variables.iter().map(|v| v.lo).sum::<u64>() > problem.max_total() {
         return Err(infeasible(
             "the variables' lower bounds already exceed the cap",
         ));
     }
-    let mut f = Memo {
-        problem,
-        limit,
-        values: HashMap::new(),
-    };
     let (best, proven) = match problem.objective {
-        Objective::MinCount => min_count(problem, &mut f)?,
-        Objective::MaxProbability => max_probability(problem, &mut f)?,
-        Objective::MinTotal => min_total(problem, &mut f)?,
+        Objective::MinCount => min_count(problem, f)?,
+        Objective::MaxProbability => max_probability(problem, f)?,
+        Objective::MinTotal => min_total(problem, f)?,
     };
     let label = |c: &Point| -> Vec<(String, u64)> {
         problem
@@ -534,7 +682,7 @@ fn all_monotone(problem: &OptimizeProblem) -> Result<bool> {
     Ok(true)
 }
 
-fn min_count(problem: &OptimizeProblem, f: &mut Memo<'_>) -> Result<(Point, bool)> {
+fn min_count(problem: &OptimizeProblem, f: &mut Memo<'_>) -> Run<(Point, bool)> {
     let var = &problem.variables[0];
     let target = problem.target.clone().unwrap_or_else(Fraction::zero);
     let (mut lo, mut hi) = (var.lo, var.hi.min(problem.max_total()));
@@ -564,19 +712,17 @@ fn min_count(problem: &OptimizeProblem, f: &mut Memo<'_>) -> Result<(Point, bool
     Err(infeasible("no count in the range reaches the target"))
 }
 
-fn best_on(
-    problem: &OptimizeProblem,
-    f: &mut Memo<'_>,
-    total: Option<u64>,
-) -> Result<(Point, bool)> {
+fn best_on(problem: &OptimizeProblem, f: &mut Memo<'_>, total: Option<u64>) -> Run<(Point, bool)> {
     let (vs, cap) = (&problem.variables, problem.max_total());
     let n = count_points(vs, cap, total);
     if n == 0 {
         return Err(infeasible("no assignment satisfies the bounds"));
     }
     if n <= u128::from(problem.exhaustive_limit) {
+        let all = points(vs, cap, total);
+        f.need(&all)?;
         let mut best: Option<(Point, Fraction)> = None;
-        for p in points(vs, cap, total) {
+        for p in all {
             let v = f.eval(&p)?;
             if best
                 .as_ref()
@@ -592,7 +738,7 @@ fn best_on(
     Ok((local_search(problem, f, total)?, false))
 }
 
-fn max_probability(problem: &OptimizeProblem, f: &mut Memo<'_>) -> Result<(Point, bool)> {
+fn max_probability(problem: &OptimizeProblem, f: &mut Memo<'_>) -> Run<(Point, bool)> {
     if all_monotone(problem)? {
         let full = problem
             .max_total()
@@ -602,14 +748,14 @@ fn max_probability(problem: &OptimizeProblem, f: &mut Memo<'_>) -> Result<(Point
     best_on(problem, f, None)
 }
 
-fn min_total(problem: &OptimizeProblem, f: &mut Memo<'_>) -> Result<(Point, bool)> {
+fn min_total(problem: &OptimizeProblem, f: &mut Memo<'_>) -> Run<(Point, bool)> {
     let target = problem.target.clone().unwrap_or_else(Fraction::zero);
     let mut lo: u64 = problem.variables.iter().map(|v| v.lo).sum();
     let mut hi = problem
         .max_total()
         .min(problem.variables.iter().map(|v| v.hi).sum());
     let mut proven = true;
-    let best = |f: &mut Memo<'_>, total: u64, proven: &mut bool| -> Result<Point> {
+    let best = |f: &mut Memo<'_>, total: u64, proven: &mut bool| -> Run<Point> {
         let (point, exact) = best_on(problem, f, Some(total))?;
         *proven = *proven && exact;
         Ok(point)
@@ -655,7 +801,7 @@ fn bump(x: &[u64], i: usize, up: bool) -> Point {
 
 /// Python's `_local_search`: greedy ascent from the lower bounds, then "move one card
 /// from variable j to variable i" steps until nothing improves.
-fn local_search(problem: &OptimizeProblem, f: &mut Memo<'_>, total: Option<u64>) -> Result<Point> {
+fn local_search(problem: &OptimizeProblem, f: &mut Memo<'_>, total: Option<u64>) -> Run<Point> {
     let vs = &problem.variables;
     let cap = total.unwrap_or_else(|| problem.max_total());
     let mut x: Point = vs.iter().map(|v| v.lo).collect();
@@ -737,11 +883,7 @@ mod tests {
         );
         let r = optimize(&p, 2_000_000).unwrap();
         let n = r.counts[0].1;
-        let mut f = Memo {
-            problem: &p,
-            limit: 2_000_000,
-            values: HashMap::new(),
-        };
+        let mut f = Memo::new(&p, 2_000_000);
         assert!(f.eval(&vec![n]).unwrap() >= Fraction::new(8u8.into(), 10u8.into()));
         assert!(f.eval(&vec![n - 1]).unwrap() < Fraction::new(8u8.into(), 10u8.into()));
         assert!(r.proven_optimal);
@@ -788,6 +930,184 @@ mod tests {
                 assert!(ps.iter().all(|p| p.iter().sum::<u64>() == t));
             }
         }
+    }
+
+    const LIMIT: usize = 2_000_000;
+
+    /// The web app's shared search: ask with what is known, work out what is needed in
+    /// `workers` pieces, repeat.
+    fn shared(p: &OptimizeProblem, one_fewer: bool, workers: usize) -> Result<Step> {
+        let mut known = HashMap::new();
+        loop {
+            let given = known.clone().into_iter().collect();
+            match solve(p, LIMIT, one_fewer, Some(given))? {
+                Step::Need {
+                    points,
+                    known: fresh,
+                } => {
+                    assert!(points.len() >= 2);
+                    for (point, v) in fresh {
+                        assert!(known.insert(point, v).is_none(), "computed twice");
+                    }
+                    for piece in points.chunks(points.len().div_ceil(workers)) {
+                        for (point, v) in piece.iter().zip(evaluate(p, piece, LIMIT)?) {
+                            assert!(known.insert(point.clone(), v).is_none(), "asked twice");
+                        }
+                    }
+                }
+                done @ Step::Done(..) => return Ok(done),
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_search_gives_the_same_answer() {
+        let ge = |n| Condition::compare(tag("land"), Op::Ge, n).unwrap();
+        let le = |n| Condition::compare(tag("land"), Op::Le, n).unwrap();
+        let ramp = Condition::compare(tag("ramp"), Op::Ge, 1).unwrap();
+        let land = || Variable::new("land", 14, 30, vec![]).unwrap();
+        let two = || {
+            vec![
+                Variable::new("land", 16, 26, vec![]).unwrap(),
+                Variable::new("ramp", 0, 8, vec![]).unwrap(),
+            ]
+        };
+        let both = Condition::and(vec![ge(3), ramp]).unwrap();
+        let mixed = Condition::and(vec![both.clone(), le(5)]).unwrap();
+        let mut cases = vec![
+            problem(Objective::MinCount, vec![land()], ge(4), Some((8, 10))),
+            problem(Objective::MinCount, vec![land()], le(1), Some((1, 10))),
+            problem(Objective::MinCount, vec![land()], ge(9), Some((99, 100))),
+            problem(Objective::MaxProbability, vec![land()], mixed.clone(), None),
+            problem(Objective::MaxProbability, two(), both.clone(), None),
+            problem(Objective::MaxProbability, two(), mixed.clone(), None),
+            problem(Objective::MinTotal, two(), both.clone(), Some((6, 10))),
+            problem(Objective::MinTotal, two(), mixed.clone(), Some((5, 10))),
+            problem(Objective::MinTotal, two(), both, Some((99, 100))),
+        ];
+        let mut local = problem(Objective::MaxProbability, two(), mixed, None);
+        local.exhaustive_limit = 0;
+        cases.push(local);
+        let mut bad = problem(Objective::MinCount, vec![land()], ge(4), Some((1, 2)));
+        bad.fixed = vec![("big".into(), Category::new(40, vec![]).unwrap())];
+        cases.push(bad);
+        for (i, p) in cases.iter().enumerate() {
+            let one_fewer = p.variables.len() == 1;
+            let alone = solve(p, LIMIT, one_fewer, None);
+            for workers in [1, 2, 3] {
+                assert_eq!(
+                    shared(p, one_fewer, workers),
+                    alone,
+                    "case {i}, {workers} workers"
+                );
+            }
+            if let Ok(Step::Done(r, fewer)) = alone {
+                let c = r.counts.first().map_or(0, |(_, c)| *c);
+                let lowest = p.variables.first().map_or(0, |v| v.lo);
+                let expected = (one_fewer && c > lowest)
+                    .then(|| evaluate(p, &[vec![c - 1]], LIMIT).unwrap().remove(0));
+                assert_eq!(fewer, expected, "case {i}: one fewer");
+            }
+        }
+    }
+
+    #[test]
+    fn asking_stops_at_the_first_batch() {
+        let p = problem(
+            Objective::MaxProbability,
+            vec![
+                Variable::new("land", 16, 26, vec![]).unwrap(),
+                Variable::new("ramp", 0, 8, vec![]).unwrap(),
+            ],
+            Condition::compare(tag("land"), Op::Le, 20).unwrap(),
+            None,
+        );
+        let slice = points(&p.variables, p.max_total(), None);
+        assert!(slice.len() > 2);
+        let step = solve(&p, LIMIT, false, Some(vec![])).unwrap();
+        assert_eq!(
+            step,
+            Step::Need {
+                points: slice,
+                known: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn lone_values_are_computed_and_handed_back() {
+        let mut p = problem(
+            Objective::MaxProbability,
+            vec![
+                Variable::new("land", 16, 26, vec![]).unwrap(),
+                Variable::new("ramp", 0, 8, vec![]).unwrap(),
+            ],
+            Condition::and(vec![
+                Condition::compare(tag("land"), Op::Ge, 3).unwrap(),
+                Condition::compare(tag("ramp"), Op::Ge, 1).unwrap(),
+                Condition::compare(tag("land"), Op::Le, 6).unwrap(),
+            ])
+            .unwrap(),
+            None,
+        );
+        p.exhaustive_limit = 0; // step by step from the lower bounds
+        let Step::Need { points, known } = solve(&p, LIMIT, false, Some(vec![])).unwrap() else {
+            panic!("nothing is known yet");
+        };
+        assert_eq!(known, vec![]);
+        let given = points
+            .iter()
+            .cloned()
+            .zip(evaluate(&p, &points, LIMIT).unwrap())
+            .collect();
+        let Step::Need { known, .. } = solve(&p, LIMIT, false, Some(given)).unwrap() else {
+            panic!("one step is not the whole search");
+        };
+        let start: Point = vec![16, 0];
+        let value = evaluate(&p, std::slice::from_ref(&start), LIMIT)
+            .unwrap()
+            .remove(0);
+        assert_eq!(known, vec![(start, value)]);
+    }
+
+    #[test]
+    fn extra_known_values_change_nothing() {
+        let p = problem(
+            Objective::MinCount,
+            vec![Variable::new("land", 14, 30, vec![]).unwrap()],
+            Condition::compare(tag("land"), Op::Ge, 4).unwrap(),
+            Some((8, 10)),
+        );
+        let every: Vec<Point> = (14..=30).map(|n| vec![n]).collect();
+        let known = every
+            .iter()
+            .cloned()
+            .zip(evaluate(&p, &every, LIMIT).unwrap())
+            .collect();
+        let Step::Done(r, fewer) = solve(&p, LIMIT, true, Some(known)).unwrap() else {
+            panic!("everything was known");
+        };
+        assert_eq!(
+            Step::Done(r.clone(), fewer),
+            solve(&p, LIMIT, true, None).unwrap()
+        );
+        assert!(r.evaluations < every.len());
+    }
+
+    #[test]
+    fn evaluate_takes_only_points_within_the_bounds() {
+        let p = problem(
+            Objective::MaxProbability,
+            vec![Variable::new("land", 14, 30, vec![]).unwrap()],
+            Condition::compare(tag("land"), Op::Ge, 4).unwrap(),
+            None,
+        );
+        for bad in [vec![13], vec![31], vec![], vec![20, 1]] {
+            let e = evaluate(&p, &[vec![20], bad], LIMIT).unwrap_err();
+            assert!(matches!(e, Error::Validation { ref field, .. } if field == "evaluate"));
+        }
+        let v = evaluate(&p, &[vec![20], vec![14]], LIMIT).unwrap();
+        assert!(v[0] > v[1]);
     }
 
     #[test]

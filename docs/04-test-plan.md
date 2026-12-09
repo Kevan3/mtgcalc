@@ -122,6 +122,7 @@ Hypothesis generates:
 | P8 | Mean and variance equal the closed forms; covariance of two atoms equals the closed form | MATH §3, §4 |
 | P9 | Mulligan with M = 0 == no-mulligan `probability` (hand 7) | MATH §9 |
 | P10 | `optimal_keep.value ≥ mulligan_report(keep rule).p_success` for random keep rules | MATH §9.5 |
+| P10b | `strategy_values(prep) == run_mulligan(prep).strategy` on the Python and the default engine (the shortcut `exact_values` takes under a mulligan) | LLD §6.2 |
 | P11 | Optimizer: bisection result == linear-scan result when classified monotone | MATH §10 |
 | P12 | Monotone-classified queries: P non-decreasing in the variable (checked on a grid) | MATH §10.2 |
 | P13 | `parse(format(q)) == q` for generated queries | FR-37 |
@@ -275,6 +276,111 @@ Pure engine work gains about 20×. Mulligan-heavy work gains less, because hand 
 | Optimizer, 99 cards, 2 variables + mulligans | 197 ms | 51 ms | 28 ms |
 | Heavy Commander optimizer (308 candidates) | 5.43 s | 0.67 s | 0.44 s |
 
+## 14d. Optimizer speed-up (2026-12-08)
+
+No search changed: every case evaluates the same decks and gives the same answer, evaluation count and frontier as before. Everything below compares the same benchmark problems before and after the change.
+
+What changed:
+- **Rust engine:**
+  - One draw cache per call (all checkpoints and mulligan depths), and one for a whole optimizer run (`DrawMemory`, capped at 20,000 keys).
+  - Opening hands are enumerated once per call, not once per depth.
+  - A free mulligan's repeated depth is reused.
+  - Allocation-free program evaluation.
+  - Settled states are removed in place.
+  - A bottoming fast path when untracked cards are enough.
+- **Both cores:** `exact_values` under a mulligan computes only the strategy (`strategy_values` / `strategy_only`), so mulliganed hands settle at the opening hand.
+- **Desktop:** `optimize` hands the whole search to the Rust optimizer when the native engine is installed and `workers` is not set (LLD §6.3).
+
+Fastest of 3 interleaved runs pinned to one core for native and web (1 run for the four-type case), and fastest of 2 for the desktop, on the dev machine. 60 cards unless noted; "+ mull." = London mulligan, keep 2–5 land, up to 2 mulligans.
+
+| "How many should I play?" problem | Native before → after | Web (WebAssembly) before → after | Desktop before → after |
+|---|---|---|---|
+| One type, best chance + mull. | 11.9 → 5.9 ms | 74.8 → 40.2 ms | 25 → 7 ms |
+| Two types share 34 cards, best chance | 1.6 → 1.1 ms | 2.9 → 2.2 ms | — |
+| Two types share 34 cards + mull. (185 decks) | 78 → 34 ms | 143 → 82 ms | 262 → 50 ms |
+| Commander, two types share 50 cards + mull., free first (115 decks) | 90 → 31 ms | 183 → 60 ms | 219 → 37 ms |
+| Three types share 40 cards, best chance (114 decks) | 43 → 21 ms | 101 → 48 ms | — |
+| Three types share 40 cards + mull. (2,315 decks) | 3.93 → 1.66 s | 5.59 → 2.44 s | 6.73 → 1.63 s |
+| Four types share 40 cards + mull. (3,514 decks) | 17.9 → 7.4 s | 26.4 → 10.1 s | — |
+
+The desktop column is the app's default: before, Python drove the native engine on 8 threads; after, the Rust optimizer runs on one thread. Peak memory of the four-type case is 11 MB; caching opening hands across decks had cost 92 MB, so they are not cached.
+
+Verification:
+- **Outputs:** every benchmark answer is byte-identical before and after, native and WebAssembly.
+- **Tests:**
+  - `cargo test`: 95 passed. New tests cover programs deeper than the in-place stack, a reused free-mulligan depth equal to a fresh one, the strategy shortcut equal to the full computation (also with a shared memory), and a draw cache that is exact and empties itself when full.
+  - Python engine, property, unit, oracle, reference and web-fixture suites: 435 passed, including the new P10b.
+  - `test_optimizer_conformance.py`: 20 passed, including checks that the default `optimize` runs once in Rust with Python's exact answer and error types, and that explicit `workers` keeps the Python search.
+  - Web unit tests (real `.wasm`): 823 passed.
+- **Planted defects, all caught:**
+  - Reusing the last depth too.
+  - Wrong operands for n-ary operators.
+  - The Rust shortcut keeping the wrong outputs.
+  - Early resolution without the future-denominator scale.
+  - The Python shortcut keeping the wrong outputs.
+
+## 14e. Shared searches in the web app (2026-12-08)
+
+"How many should I play?" in the web app is shared between workers (LLD §11.2, §11.3; ADR-0013 §5). The search itself is unchanged and runs in one worker; the decks it checks in a batch are worked out by all of them.
+
+Timings on the dev machine (4 cores, 8 threads). Every shared answer is byte-identical to the one-worker answer.
+
+| "How many should I play?" problem | One worker | Shared, Node (8 workers) | Shared, Chromium | Shared, Firefox |
+|---|---|---|---|---|
+| Three types share 40 cards + mull. (2,315 decks) | 2.1 s | 0.49 s | 0.51 s | 0.63 s |
+| Four types share 40 cards + mull. (3,514 decks) | 8.9 s | 2.1 s | 2.1 s | 2.3 s |
+| Two types share 34 cards + mull. (185 decks) | 64 ms | 23 ms | 27 ms | 38 ms |
+| Two types, fewest cards for a target + mull. (21 small steps) | 70 ms | 75 ms | 82 ms | 105 ms |
+| One type, fewest for a target + mull. (one deck at a time) | 8 ms | 8 ms | 9 ms | 16 ms |
+
+- **Method.**
+  - "One worker" is Node on one thread; the browsers' one-worker times are within 15% of it (Chromium 2.1 s and 8.8 s, Firefox 2.4 s and 9.8 s).
+  - Node: `worker_threads` running the release `.wasm`, fastest of 3 (2 for four types).
+  - Browsers: `createLiveEngine` with the real workers (Vite dev server, same `.wasm`), fastest of 3 runs on one engine, after `warmUp()` and a 1.5 s pause, as when the player sets up the question. The four-type case was timed without the pause.
+- **Scaling.** Two workers halve the time and four quarter it. Beyond four cores, hyper-threads add about 10%.
+- **Small searches.** A search that needs many small steps pays a round trip per step, at most a few tens of milliseconds. A search that checks one deck at a time never shares, because lone decks are worked out by the searching worker.
+- **Memory.** A helper's WebAssembly memory is about 4 MB after its piece of the four-type case, against 6.6 MB for one worker doing the whole search.
+- **First press.** Without `warmUp()`, the first shared search also waits for the helpers to load. For a small search that is 0.3–0.7 s; for a big one it is a small part of the total.
+
+Verification:
+- **Rust** (`cargo test`, 100 passed):
+  - A shared search, driven in 1, 2 and 3 pieces, gives `optimize`'s answer for 11 problems: every objective, bisection, scan, exhaustive and local search, infeasible targets, refused problems, and the one-fewer chance.
+  - An asking search stops at the first batch.
+  - Lone values are computed and handed back.
+  - Extra known values change nothing.
+  - `evaluate` refuses points outside the bounds.
+- **Python conformance** (`test_optimizer_conformance.py`, 21 passed):
+  - The JSON ask/evaluate loop, in 1 to 4 pieces, equals the plain request (and so Python's answer) on the 250 generated problems.
+  - It also equals the plain request on the 60 one-fewer problems.
+  - Malformed and out-of-bounds sharing requests are refused.
+- **Web** (Vitest, real `.wasm`): the pool gives the one-worker reply for 9 requests, among them:
+  - every objective and one-fewer;
+  - an infeasible target;
+  - a too-large problem;
+  - a refused problem.
+
+  Other tests:
+  - Every worker gets a piece.
+  - Other requests and a pool of one go to one worker unchanged.
+  - A helper's crash ends the whole search, and late replies from replaced workers cannot disturb the next search.
+  - The first failing piece's problem is the answer.
+  - Values the search worked out itself are passed back.
+  - `warmUp()` starts the helpers once.
+  - Choosing the question in the app starts them.
+- **End-to-end:** the Chromium and Firefox suites pass with the pool.
+- **Planted defects, all caught:**
+  - Never asking.
+  - Counting known values as used.
+  - One fewer taken one card higher.
+  - Dropping the computed values, in Rust and in the page.
+  - Merging pieces out of order.
+  - The last failing piece winning.
+  - Accepting a replaced worker's reply.
+  - Never sharing.
+  - Not warming up.
+
+  Raising the "two or more decks" threshold is not caught: it changes timing only.
+
 ## 15. Prototype 0.1.0 results (2026-11-14)
 
 | Gate | Result |
@@ -339,7 +445,7 @@ Results: 76 Rust unit tests; 90 text-conformance tests; 8 of 8 planted parser de
 
 ### 16.1d Port stage 5 (the card-count optimizer)
 
-- Conformance (`tests/engine/test_optimizer_conformance.py`): 250 generated problems (1–3 variables, every objective, fixed categories, mulligans, budgets, exhaustive limits 0/3/5000, monotonicity forced or detected, 16 rule shapes) give Python's `to_dict(OptimizeResult)` exactly, including `evaluations` and the frontier, or the same infeasible/validation error. Also: 8 invalid problems with Python's field and message, three realistic cases (exhaustive, bisection, local search), and `one_fewer` checked against the desktop app's `_one_fewer` on 60 generated problems.
+- Conformance (`tests/engine/test_optimizer_conformance.py`): 250 generated problems (1–3 variables, every objective, fixed categories, mulligans, budgets, exhaustive limits 0/3/5000, monotonicity forced or detected, 16 rule shapes) give Python's `to_dict(OptimizeResult)` exactly, including `evaluations` and the frontier, or the same infeasible/validation error. Also: 8 invalid problems with Python's field and message, three realistic cases (exhaustive, bisection, local search), and `one_fewer` checked against the desktop app's `_one_fewer` on 60 generated problems. The web app's shared search (ask with known values, evaluate the batches it needs) gives the same JSON on all of them (§14e).
 - Planted defects: 7 of 7 caught (ties prefer more cards, local search accepting equal moves, bisection midpoint, `>` treated as not monotone, exhaustive limit off by one, pruning that stops instead of skipping, frontier length). "`>` not monotone" first survived, because every generated rule used `>=`. Rules with `>`, `NOT`, `->` and `atleast` were added; the defect is now caught.
 - Web: 6 golden how-many cases (each mode, answered and out of reach) equal the desktop app's headline, details and rows. Reducer tests cover the pre-filled rows. Component tests cover each mode, the run-on-request button, focus, and problems (bounds against the deck size, a pasted decklist). E2E journeys and axe, before and after running.
 - Results (2026-11-24): Rust 91 tests; Python 536 passed, 97% coverage; Vitest 750 passed (97.5% statements, 91.8% branches); Playwright 76 passed, 11 skipped. The WebAssembly is 352 kB gzipped (budget 500 kB).

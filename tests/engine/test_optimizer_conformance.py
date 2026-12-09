@@ -20,7 +20,7 @@ from hypothesis import strategies as st
 
 from mtgcalc.analysis.optimizer import Objective, OptimizeProblem, Variable, optimize
 from mtgcalc.engine.select import native_module
-from mtgcalc.errors import InfeasibleError, ValidationError
+from mtgcalc.errors import InfeasibleError, StateSpaceTooLargeError, ValidationError
 from mtgcalc.io.expr import parse_condition
 from mtgcalc.model.conditions import Query
 from mtgcalc.model.deck import Category
@@ -40,6 +40,34 @@ def rust(problem: OptimizeProblem) -> Json:
     assert module is not None
     reply: Json = json.loads(module.probability_json(json.dumps({"optimize": to_dict(problem)})))
     return reply
+
+
+def shared(problem: OptimizeProblem, workers: int, *, one_fewer: bool = False) -> Json:
+    """The web app's shared search: ask with the values known so far, work out the points
+    it needs in ``workers`` pieces (the first failing piece's error is the answer), repeat.
+    Values the asking search computed itself come back with what it needs."""
+    module = native_module()
+    assert module is not None
+    p = to_dict(problem)
+    ask: Json = {"optimize": p, "one_fewer": True} if one_fewer else {"optimize": p}
+    known: list[Json] = []
+    while True:
+        reply: Json = json.loads(module.probability_json(json.dumps({**ask, "known": known})))
+        if reply.get("type") != "Need":
+            return reply
+        known += reply["known"]
+        points = reply["points"]
+        assert len(points) >= 2
+        assert not {tuple(k["point"]) for k in known} & {tuple(x) for x in points}
+        size = -(-len(points) // workers)
+        for i in range(0, len(points), size):
+            piece = points[i : i + size]
+            request = json.dumps({"optimize": p, "evaluate": piece})
+            got: Json = json.loads(module.probability_json(request))
+            if got["type"] == "Error":
+                return got
+            assert got["type"] == "Values"
+            known += [{"point": x, "value": v} for x, v in zip(piece, got["values"], strict=True)]
 
 
 def assert_same(problem: OptimizeProblem) -> Json:
@@ -124,9 +152,10 @@ def problems(draw: st.DrawFn) -> OptimizeProblem:
 
 
 @settings(max_examples=250)
-@given(problems())
-def test_generated_problems_match_python(problem: OptimizeProblem) -> None:
-    assert_same(problem)
+@given(problems(), st.integers(1, 4))
+def test_generated_problems_match_python(problem: OptimizeProblem, workers: int) -> None:
+    got = assert_same(problem)
+    assert shared(replace(problem, workers=1), workers) == got
 
 
 def test_how_many_lands_for_four_by_turn_four() -> None:
@@ -266,6 +295,7 @@ def test_one_fewer_is_the_chance_of_one_card_less(problem: OptimizeProblem) -> N
     assert module is not None
     req = {"optimize": to_dict(problem), "one_fewer": True}
     got = json.loads(module.probability_json(json.dumps(req)))
+    assert shared(problem, 3, one_fewer=True) == got
     ((_, c),) = res.counts
     (var,) = problem.variables
     if c == var.lo:
@@ -298,3 +328,99 @@ def test_one_fewer_needs_one_variable_and_an_optimize_request() -> None:
     assert got["kind"] == "malformed"
     got = json.loads(module.probability_json(json.dumps({"rule": "land >= 1", "one_fewer": True})))
     assert got["kind"] == "malformed"
+
+
+def test_shared_search_requests_are_checked() -> None:
+    module = native_module()
+    assert module is not None
+    lumpy = Query(parse_condition("land >= 3 @T3 AND land <= 5 @T6"))
+    p = to_dict(replace(_base(objective="max_probability", query=lumpy), target=None))
+
+    def ask(req: Json) -> Json:
+        reply: Json = json.loads(module.probability_json(json.dumps(req)))
+        return reply
+
+    malformed: list[Json] = [
+        {"rule": "land >= 1", "known": []},
+        {"rule": "land >= 1", "evaluate": [[20]]},
+        {"optimize": p, "evaluate": [[20]], "known": []},
+        {"optimize": p, "evaluate": [[20]], "one_fewer": True},
+        {"optimize": p, "known": [{"point": [20]}]},
+        {"optimize": p, "known": [{"point": [20], "value": {"type": "Fraction", "value": "x"}}]},
+    ]
+    for req in malformed:
+        assert ask(req)["kind"] == "malformed", req
+    lo, hi = p["variables"][0]["lo"], p["variables"][0]["hi"]
+    for bad in [[lo - 1], [hi + 1], [], [lo, 0]]:
+        got = ask({"optimize": p, "evaluate": [[lo], bad]})
+        assert (got["kind"], got["field"]) == ("validation", "evaluate"), bad
+    got = ask({"optimize": p, "evaluate": [[hi], [lo]]})
+    assert got["type"] == "Values" and len(got["values"]) == 2
+    need = ask({"optimize": p, "known": []})
+    assert need["type"] == "Need" and len(need["points"]) >= 2
+
+
+# --- optimize() itself runs the search in Rust when the native engine is installed ----
+
+
+def _counting_calls(mp: pytest.MonkeyPatch) -> list[str]:
+    """Records every request ``optimize`` sends to the native optimizer."""
+    module = native_module()
+    assert module is not None
+    calls: list[str] = []
+    real = module.probability_json
+
+    def spy(request: str) -> str:
+        calls.append(request)
+        reply: str = real(request)
+        return reply
+
+    mp.setattr(module, "probability_json", spy)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        OptimizeProblem(
+            deck_size=60,
+            variables=(Variable("land", 20, 26), Variable("ramp", 0, 8)),
+            query=Query(parse_condition("land >= 3 @T3 AND ramp >= 1 @T3")),
+            mulligan=MulliganConfig(priority=(PriorityGroup(Tag("land"), 3),), max_mulligans=2),
+            objective="max_probability",
+            budget=30,
+        ),
+        _base(target=Fraction(7, 10)),
+        _base(objective="max_probability", target=None),
+    ],
+)
+def test_default_optimize_runs_in_rust_with_pythons_answer(problem: OptimizeProblem) -> None:
+    with _python_engine():
+        expected = optimize(replace(problem, workers=1))
+    with pytest.MonkeyPatch.context() as mp:
+        calls = _counting_calls(mp)
+        got = optimize(problem)
+    assert len(calls) == 1
+    assert got == expected
+
+
+def test_default_optimize_keeps_pythons_errors() -> None:
+    hopeless = _base(target=Fraction(999, 1000), variables=(Variable("land", 18, 19),))
+    with _python_engine(), pytest.raises(InfeasibleError) as python:
+        optimize(replace(hopeless, workers=1))
+    with pytest.MonkeyPatch.context() as mp:
+        calls = _counting_calls(mp)
+        with pytest.raises(InfeasibleError) as native:
+            optimize(hopeless)
+        with pytest.raises(StateSpaceTooLargeError) as big:
+            optimize(_base(), limit=1)
+    assert str(native.value) == str(python.value)
+    assert big.value.limit == 1 and big.value.estimate > 1
+    assert len(calls) == 2
+
+
+def test_explicit_workers_keep_the_python_search() -> None:
+    with pytest.MonkeyPatch.context() as mp:
+        calls = _counting_calls(mp)
+        optimize(replace(_base(target=Fraction(7, 10)), workers=2))
+    assert calls == []

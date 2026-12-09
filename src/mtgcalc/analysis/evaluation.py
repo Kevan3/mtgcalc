@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from fractions import Fraction
 from typing import Literal
 
-from mtgcalc.analysis.mulligan import run_mulligan
+from mtgcalc.analysis.mulligan import strategy_values
 from mtgcalc.analysis.prepare import Prepared, prepare
 from mtgcalc.engine.base import DEFAULT_LIMIT, Engine
 from mtgcalc.engine.montecarlo import simulate
@@ -25,7 +25,7 @@ def exact_values(
 ) -> dict[str, Fraction]:
     """Exact probability of every output (strategy-level when mulligans are modelled)."""
     if prep.plan is not None:
-        return dict(run_mulligan(prep, engine=engine, limit=limit).strategy)
+        return strategy_values(prep, engine=engine, limit=limit)
     eng = engine if engine is not None else default_engine()
     res = eng.run(prep.cq, limit=limit)
     return {n: Fraction(res.outputs[n], res.denominator) for n in prep.names}
