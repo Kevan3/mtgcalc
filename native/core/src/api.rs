@@ -6,19 +6,42 @@
 
 use num_bigint::BigUint;
 
-use crate::engine::{self, Options, Output, Query, Start};
+use crate::engine::{self, DrawCache, Options, Output, Query, Start};
 use crate::error::{Error, Result};
 use crate::mulligan::{self, DepthResult, HandValue};
 use crate::policy::MulliganPlan;
 use crate::weight::Weight;
+
+/// The ways to draw a batch, remembered between calls (for `u128` and big weights).
+///
+/// They depend only on the cards left and the number drawn, so one memory may serve any
+/// queries: the optimizer keeps one for all the decks it tries.
+#[derive(Default)]
+pub struct DrawMemory {
+    small: DrawCache<u128>,
+    big: DrawCache<BigUint>,
+}
 
 /// Evaluates a query exactly (see [`engine::run`]).
 ///
 /// # Errors
 /// [`Error::Invalid`] for malformed input, [`Error::Limit`] when too many states are live.
 pub fn run(q: &Query, start: Option<&Start>, opts: &Options) -> Result<Output<BigUint>> {
-    match engine::run::<u128>(q, start, opts) {
-        Err(Error::Overflow) => engine::run::<BigUint>(q, start, opts),
+    run_with(q, start, opts, &mut DrawMemory::default())
+}
+
+/// [`run`], remembering the ways to draw in `memory`.
+///
+/// # Errors
+/// As [`run`].
+pub fn run_with(
+    q: &Query,
+    start: Option<&Start>,
+    opts: &Options,
+    memory: &mut DrawMemory,
+) -> Result<Output<BigUint>> {
+    match engine::run_with::<u128>(q, start, opts, &mut memory.small) {
+        Err(Error::Overflow) => engine::run_with::<BigUint>(q, start, opts, &mut memory.big),
         other => other.map(|o| o.to_big()),
     }
 }
@@ -32,8 +55,21 @@ pub fn mulligan_depths(
     plan: &MulliganPlan,
     opts: &Options,
 ) -> Result<Vec<DepthResult<BigUint>>> {
-    match mulligan::depths::<u128>(q, plan, opts) {
-        Err(Error::Overflow) => mulligan::depths::<BigUint>(q, plan, opts),
+    mulligan_depths_with(q, plan, opts, &mut DrawMemory::default())
+}
+
+/// [`mulligan_depths`], remembering the ways to draw in `memory`.
+///
+/// # Errors
+/// As [`run`].
+pub fn mulligan_depths_with(
+    q: &Query,
+    plan: &MulliganPlan,
+    opts: &Options,
+    memory: &mut DrawMemory,
+) -> Result<Vec<DepthResult<BigUint>>> {
+    match mulligan::depths_with::<u128>(q, plan, opts, &mut memory.small) {
+        Err(Error::Overflow) => mulligan::depths_with::<BigUint>(q, plan, opts, &mut memory.big),
         other => other.map(|depths| depths.iter().map(depth_to_big).collect()),
     }
 }

@@ -9,8 +9,8 @@ induction (MATH §9.5).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 from mtgcalc.analysis.prepare import KEEP_SUFFIX, Prepared, prepare
@@ -69,14 +69,47 @@ def run_mulligan(
         )
         for m, d in enumerate(eng.mulligan(prep.cq, plan, limit=limit))
     )
-    reach = [Fraction(1)]
-    for d in depths[:-1]:
-        reach.append(reach[-1] * (1 - d.p_keep))
+    reach = _reach([d.p_keep for d in depths])
     strategy = {
         n: sum((r * d.with_keep[n] for r, d in zip(reach, depths, strict=True)), Fraction(0))
         for n in prep.names
     }
-    return MulliganOutcome(depths, tuple(reach), strategy)
+    return MulliganOutcome(depths, reach, strategy)
+
+
+def _reach(p_keep: Sequence[Fraction]) -> tuple[Fraction, ...]:
+    """P(reach depth m): every earlier hand was mulliganed (MATH §9.3)."""
+    reach = [Fraction(1)]
+    for p in p_keep[:-1]:
+        reach.append(reach[-1] * (1 - p))
+    return tuple(reach)
+
+
+def strategy_values(
+    prep: Prepared, *, engine: Engine | None = None, limit: int = DEFAULT_LIMIT
+) -> dict[str, Fraction]:
+    """``run_mulligan(prep).strategy``, faster: only the "and kept" outputs are computed.
+
+    Without the "always keep" outputs, a hand that is mulliganed is settled as soon as it is
+    drawn (early resolution) instead of being followed through every turn.
+    """
+    plan = prep.plan
+    if plan is None:
+        raise ValidationError("scenario.mulligan", "scenario has no mulligan configuration")
+    eng = engine if engine is not None else default_engine()
+    kept = tuple((n, p) for n, p in prep.cq.outputs if n.endswith(KEEP_SUFFIX))
+    depths = eng.mulligan(replace(prep.cq, outputs=kept), plan, limit=limit)
+    reach = _reach([Fraction(d.keep_weight, d.hands_total) for d in depths])
+    return {
+        n: sum(
+            (
+                r * Fraction(d.outputs[n + KEEP_SUFFIX], d.denominator)
+                for r, d in zip(reach, depths, strict=True)
+            ),
+            Fraction(0),
+        )
+        for n in prep.names
+    }
 
 
 def mulligan_report(

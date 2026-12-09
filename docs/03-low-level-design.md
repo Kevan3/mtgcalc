@@ -438,7 +438,10 @@ The native engine lives in the Rust workspace `native/` (ADR-0013 §1): the engi
 - Malformed input → `Error::Invalid` → Python `ValueError`.
 - More than `limit` live states → `Error::Limit` → `StateLimitExceeded` → `StateSpaceTooLargeError`.
 
-**DP structure:** `engine::dp` drives a `Run` struct with one method per phase: `draw`, `evaluate_leaves`, `observe`, `resolve_early`, `retire`, `finish`. Transitions come from `DrawEnumerator` and are cached per (remaining vector, pool) within a batch.
+**DP structure:** `engine::dp` drives a `Run` struct with one method per phase: `draw`, `evaluate_leaves`, `observe`, `resolve_early`, `retire`, `finish`.
+- **Transitions** come from `DrawEnumerator`, cached in a `DrawCache` keyed by (remaining vector, pool, batch size). The ways to draw depend only on that key, so one cache serves every checkpoint and mulligan depth of a call. The optimizer keeps one (`api::DrawMemory`, a `u128` and a `BigUint` cache) for every deck it tries. A cache that reaches 20,000 keys empties itself, which bounds memory to tens of megabytes. Opening-hand lists are not cached across decks: they are large and each deck has its own.
+- **`resolve_early`** removes settled states in place (`retain`), so the others are not rehashed.
+- **`Program::eval` / `eval3`** use an evaluation stack sized at validation (in place up to 32 values, on the heap beyond), so evaluating a state allocates nothing.
 
 **Python interface** (the GIL is released during each call):
 
@@ -475,9 +478,11 @@ def hand_values(engine: Runner, cq, plan, output, *, limit) -> tuple[tuple[HandV
 ```
 
 For each depth m:
-1. Enumerate the drawn compositions with `transitions(K, pool, draw)`.
-2. Apply `bottom(...)` and the keep rule.
+1. Enumerate the drawn compositions with `transitions(K, pool, draw)`, once for all depths.
+2. Apply `bottom(...)` and the keep rule. When the hand holds at least as many untracked cards as must go, the bottomed vector is zero without consulting the priorities.
 3. Seed `(kept, bottomed, keep bit)` states with denominator C(N, draw) and `removed = draw`, then run the DP.
+
+A depth that bottoms as many cards as the depth before (a free mulligan), and is not the last, gives exactly the same result. The Rust port reuses that result instead of repeating the DP.
 
 `hand_values` runs the DP from each distinct `(kept, bottomed)` pair, with weight 1 and denominator 1, memoized across depths. `KEEP_BIT` (= 0) lives in `compile/policy.py` so that both the engine and analysis layers can use it.
 
@@ -521,6 +526,8 @@ combine: reach_0 = 1; reach_{m+1} = reach_m·(1 − p_keep_m); P[o] = Σ reach_m
 
 The `"&keep"` outputs are built by appending `BIT 0, AND 2` to the output's postfix program. Each output gets the strategy-level probability, so conditional queries and turn tables under a mulligan reuse this routine.
 
+`exact_values` needs only the strategy, so it calls `strategy_values` (Rust: `strategy_only`). That function runs the depths with the `"&keep"` outputs alone. A hand that is mulliganed then settles at the opening hand through early resolution, because `o ∧ KEEP` is already false. Otherwise it would be followed through every turn to compute `forced[o]`. The result equals `run_mulligan(prep).strategy` exactly (property P10b, and a Rust unit test).
+
 **Optimal keep (FR-48):** `engine.hand_values(cq, plan, "success")` (§5.6) gives `s_m(h)` for each depth and composition h, memoized by `(kept, b)`. Then:
 
 ```text
@@ -552,7 +559,7 @@ def optimize(problem, evaluate=None) -> OptimizeResult
   - It times every evaluation, and `.many(points)` only goes parallel when the average evaluation takes at least `PARALLEL_MIN_SECONDS` (2 ms). Below that, the thread hand-off costs more than it saves; measured with the native engine, where small evaluations take about 0.3 ms.
   - The first evaluation always runs serially, to get a measurement.
   - `.batch` (`workers` when parallel, else 1) sizes the early-stopping scan in `min_count`.
-  - `workers` defaults to the CPU count when the native engine is active (it releases the GIL), and to 1 otherwise or when an evaluator is injected.
+  - `workers` defaults to 1. With the native engine installed, no evaluator injected and `workers` left as `None`, `optimize` hands the whole problem to the Rust optimizer (`native/core/src/optimizer.rs`) through the JSON boundary instead. It answers exactly what `workers=1` answers here (`tests/engine/test_optimizer_conformance.py`). Errors come back as `InfeasibleError`, `ValidationError` or `StateSpaceTooLargeError`. It needs no Python per candidate deck, so on one thread it beats Python driving the native engine on eight. Setting `workers` explicitly keeps the Python search with that many threads.
 - **Strategies:**
   - **`min_count`** (exactly one variable):
     - If monotone: binary search, after checking that `f(hi) ≥ target` (otherwise `InfeasibleError`).
@@ -736,7 +743,7 @@ Each module ports the named Python module. Constructors validate exactly as Pyth
 | `compile::policy` | `compile/policy.py` | `lower_bounds` (required bounds only), `build_plan` (explicit or derived quotas, keep rule via `compile_predicate`); bottoming runs in the engine's `policy` |
 | `analysis` | `analysis/prepare.py`, `analysis/mulligan.py` | `prepare` (draw size as the hand, reserved keep bit, `output AND kept` companions); `run_mulligan` (law of total probability), `exact_values`, `mulligan_report`, `optimal_keep` (backward induction; keep iff success ≥ continuation) |
 | `io::expr` | `io/expr.py` | Lexer with Python's alternatives in order; recursive descent with the same depth counting (max 64), messages and columns; numbers read as big integers and saturated to `i64` (no count or playable turn reaches it); printer = `format_query` |
-| `optimizer` (stage 5) | `analysis/optimizer.py` | `Variable`/`Category`/`OptimizeProblem` with Python's checks in order (`validate`); `optimize` = Python's with one worker: the same candidate order, memo, bisection (`min_count`), exhaustive or bounded search, local search from the same start, first-maximum-wins ties, the same `evaluations` count and top-20 frontier; `InfeasibleError` messages identical |
+| `optimizer` (stage 5) | `analysis/optimizer.py` | `Variable`/`Category`/`OptimizeProblem` with Python's checks in order (`validate`); `optimize` = Python's with one worker: the same candidate order, memo, bisection (`min_count`), exhaustive or bounded search, local search from the same start, first-maximum-wins ties, the same `evaluations` count and top-20 frontier; `InfeasibleError` messages identical. `solve` runs the same search with values worked out elsewhere and stops at batches it is missing (`Step::Need`); `evaluate` works them out (§11.2) |
 | `io::decklist` | `io/decklist.py` | Each regex hand-written with Python's semantics (leftmost match, greedy `x?`/`!?` with backtracking, `$`-anchored set suffix), so no regex engine ships in the WebAssembly; `format_decklist` |
 
 ### 11.2 JSON boundary (`mtgcalc_core::json`, feature `json`)
@@ -750,7 +757,11 @@ K        = "validation" | "too_large" | "unsupported" | "malformed" | "internal"
 
 - Data-transfer types use `serde` internally tagged enums with `deny_unknown_fields`. Missing fields take Python's dataclass defaults.
 - Limits: requests up to 4 MiB, serde's nesting limit of 128, integers of 64 bits. A non-null `mulligan` is `unsupported` until port stage 4.
-- Stage 5: `{"optimize": <to_dict(OptimizeProblem)>, "limit"?, "one_fewer"?: bool}` (nothing else) → `to_dict(OptimizeResult)`; an unreachable target is `{"kind": "infeasible", "message"}` with Python's message. `one_fewer` (one variable only) adds `"one_fewer": Fraction | null`: the chance with one card fewer than the answer (Python's `_one_fewer` in `mtgcalc_gui.forms`), `null` when the answer is already the lowest count tried.
+- Stage 5: `{"optimize": <to_dict(OptimizeProblem)>, "limit"?, "one_fewer"?: bool}` (nothing else) → `to_dict(OptimizeResult)`; an unreachable target is `{"kind": "infeasible", "message"}` with Python's message. `one_fewer` (one variable only) adds `"one_fewer": Fraction | null`: the chance with one card fewer than the answer (Python's `_one_fewer` in `mtgcalc_gui.forms`), `null` when the answer is already the lowest count tried. It is the value of that deck, taken from the search's memo when it was already checked.
+- Shared searches (web app, `optimizer::solve` / `optimizer::evaluate`):
+  - `{"optimize", "limit"?, "one_fewer"?, "known": [{"point": [counts], "value": Fraction}, ...]}` runs the search with those values. It answers as above, or stops at the first batch (an exhaustive slice, or a local-search step's moves) with two or more decks it does not have: `{"type": "Need", "points": [[counts], ...], "known": [...]}`, where `known` holds the lone values it computed meanwhile (sharing a single deck gains nothing). Send everything back in `known` and repeat.
+  - `{"optimize", "limit"?, "evaluate": [[counts], ...]}` → `{"type": "Values", "values": [Fraction, ...]}`, in order; a point outside the bounds is a `validation` error on field `evaluate`, and the first failing point's error is the reply.
+  - Invariant: the final answer equals the plain request's, `evaluations` and frontier included, whatever extra values `known` holds (only the points the search uses count). Known values are trusted.
 - Stage 4: `scenario.mulligan` (or, with a decklist, `"mulligan"`) is a `to_dict(MulliganConfig)`; probabilities and tables are then strategy-level. Questions `MulliganReport`, `OptimalKeep` (Python's `to_dict`) and `MulliganAdvice` (both, `{"report", "best"}`) take a query (no `given`) or a rule.
 - Stage 3: `"question": {"type": "Distributions", "selector", "turns"}` (no query) → `{"type": "Distributions", "items": [to_dict(Distribution)…]}`; `{"type": "TurnTable", "turns"}` with a query (no `given`) or a rule → `to_dict(TurnTable)`. No question means the probability.
 - Stage 2: the deck may be `"decklist": text` (+ optional `"game"`) instead of `"scenario"`, and the question `"rule": text` (+ optional `"turn"`) instead of `"query"`; exactly one of each, else `malformed`. Parse errors are `{"kind": "parse", "line", "column", "message"}`. `parse_deck`, `parse_rule` and `format_rule` return `to_dict` JSON (frozensets sorted by `repr`, as Python).
@@ -775,7 +786,7 @@ K        = "validation" | "too_large" | "unsupported" | "malformed" | "internal"
 | "How many should I play?" (stage 5) | `FormState.hmMode` (`one`/`share`) and `hmAim` (`best`/`target`): one → `min_count` / `max_probability`; share → `min_total` / `max_probability`, with `budget` = `hmSlots` ("cards allowed"). Saved forms from the three-mode version are upgraded (`need` → one/target, `split` → share/best, `fewest` → share/target with the deck size allowed). `hmVary` rows (card type, from, to), `hmTarget` (percent, read exactly as a decimal), `hmSlots`. `buildRequest` sends Python's `how_many` problem (other card types fixed). The question runs only when the player presses "Find the best counts" (at the end of step 3 or in the answer card; it keeps focus while working), via `useLiveAnswer` `manual`/`waiting`/`run`, since a search can take seconds. While waiting, the card shows no older answer. Choosing the question or a mode pre-fills the rows from the card types the good game uses (rows already set up are kept; one: count −10 … +16; share: 0 … their total, which also becomes the cards allowed; all capped at the deck size; choosing the aim changes no rows), so the first press answers. Ranges and cards allowed may not exceed the deck size; the "from" numbers must fit in the room the other card types leave, and within the cards allowed. The target is checked only when aiming for one. An unreachable target gets the desktop app's advice, with no bug-report details. Renaming a card type renames it wherever it was chosen |
 | `forms/answer.ts` | `readReply(goal, text) → View`: an answer, or a problem with a plain headline and advice per error kind, plus technical details kept apart |
 | `engine/scheduler.ts` | `LiveScheduler(transport, listener, clock)`: `submit`, `cancel`, `receive`, `crashed`. Invariants (property-tested): only the newest request is ever answered, cancelled requests never are, no request is sent twice, and the newest request is eventually answered |
-| `engine/transport.ts` | Worker plumbing: `restart()` replaces the worker, messages from a replaced worker are ignored, and a crash becomes an `internal` error reply |
+| `engine/transport.ts` | Worker plumbing: `restart()` replaces every worker, messages from a replaced worker are ignored, and a crash in any worker becomes an `internal` error reply. Each worker handles one message at a time. An optimize request (one starting `{"optimize":`, as `buildRequest` writes it) is shared when there is more than one worker (`poolSize()`: `navigator.hardwareConcurrency`, 1 to 8): the helpers start when the player chooses "How many should I play?" (`warmUp()`, from `useLiveAnswer`) or else when a search first needs them; worker 0 asks with the values known so far; a `Need` is cut into one contiguous piece per worker (`split`, so nearby decks share draw caches) for `evaluate`; the pieces' values are merged in order, the first failing piece's reply being the answer, as with one worker. Everything else goes to worker 0 unchanged |
 | `app/useLiveAnswer.ts` | One `job` string holds the request and the goal it answers. A valid form submits it; an invalid form cancels. The reply is worded with its own request's goal |
 | `App.tsx` | A field's problem shows once typing has paused for 1 s, or once the field has lost focus, and never while the player is typing in it |
 

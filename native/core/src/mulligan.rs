@@ -7,8 +7,9 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::binom::Binom;
-use crate::engine::{binom_for, dp, insert, transitions, Dist, Key, Options, Query};
+use crate::engine::{
+    binom_for, dp, insert, transitions, Dist, DrawCache, Draws, Key, Options, Query,
+};
 use crate::error::{invalid, Result};
 use crate::policy::MulliganPlan;
 use crate::weight::{add, Weight};
@@ -52,26 +53,26 @@ struct Drawn<W> {
     weight: W,
 }
 
-/// Every drawn-hand composition at `depth`, with what the policy keeps.
+/// Every drawn-hand composition (`hands`, the same at every depth) with what the policy
+/// keeps at `depth`.
 fn drawn_hands<W: Weight>(
-    q: &Query,
+    hands: &Draws<W>,
     plan: &MulliganPlan,
-    binom: &Binom<W>,
     depth: usize,
 ) -> Result<Vec<Drawn<W>>> {
-    transitions(binom, &q.counts, q.pool, plan.draw)?
-        .into_iter()
+    hands
+        .iter()
         .map(|(hand, weight)| {
             let tracked: u32 = hand.iter().map(|&h| u32::from(h)).sum();
             let bottomed = plan
                 .policy
-                .bottom(&hand, plan.draw - tracked, plan.bottoms[depth])?;
+                .bottom(hand, plan.draw - tracked, plan.bottoms[depth])?;
             let kept = hand.iter().zip(&bottomed).map(|(h, b)| h - b).collect();
             Ok(Drawn {
-                hand,
+                hand: hand.clone(),
                 kept,
                 bottomed,
-                weight,
+                weight: weight.clone(),
             })
         })
         .collect()
@@ -106,30 +107,49 @@ pub fn depths<W: Weight>(
     plan: &MulliganPlan,
     opts: &Options,
 ) -> Result<Vec<DepthResult<W>>> {
+    depths_with(q, plan, opts, &mut DrawCache::default())
+}
+
+/// [`depths`], remembering the ways to draw in `draws` (see [`DrawCache`]).
+pub(crate) fn depths_with<W: Weight>(
+    q: &Query,
+    plan: &MulliganPlan,
+    opts: &Options,
+    draws: &mut DrawCache<W>,
+) -> Result<Vec<DepthResult<W>>> {
     check(q, plan)?;
     let binom = binom_for::<W>(q, plan.draw);
     let hands_total = binom.get(q.deck_size, plan.draw)?;
-    (0..=plan.max_depth())
-        .map(|m| {
-            let mut dist: Dist<W> = Dist::default();
-            let mut keep_weight = W::zero();
-            for d in drawn_hands(q, plan, &binom, m)? {
-                let keep = m == plan.max_depth() || plan.keeps(&d.kept);
-                let bits = if keep { 1u64 << KEEP_BIT } else { 0 };
-                if keep {
-                    keep_weight = add(&keep_weight, &d.weight)?;
-                }
-                insert(&mut dist, key(&d.kept, &d.bottomed, bits), d.weight)?;
+    // The same at every depth. Not cached: it is large, and each deck has its own.
+    let hands = transitions(&binom, &q.counts, q.pool, plan.draw)?;
+    let mut out: Vec<DepthResult<W>> = Vec::with_capacity(plan.bottoms.len());
+    for m in 0..=plan.max_depth() {
+        // A depth that bottoms as many cards as the one before (a free mulligan), and is
+        // not the last (where every hand is kept), repeats that depth exactly.
+        if m > 0 && m < plan.max_depth() && plan.bottoms[m] == plan.bottoms[m - 1] {
+            let same = out[m - 1].clone();
+            out.push(same);
+            continue;
+        }
+        let mut dist: Dist<W> = Dist::default();
+        let mut keep_weight = W::zero();
+        for d in drawn_hands(&hands, plan, m)? {
+            let keep = m == plan.max_depth() || plan.keeps(&d.kept);
+            let bits = if keep { 1u64 << KEEP_BIT } else { 0 };
+            if keep {
+                keep_weight = add(&keep_weight, &d.weight)?;
             }
-            let out = dp(q, &binom, dist, hands_total.clone(), plan.draw, opts)?;
-            Ok(DepthResult {
-                keep_weight,
-                hands_total: hands_total.clone(),
-                outputs: out.outputs,
-                denominator: out.denominator,
-            })
-        })
-        .collect()
+            insert(&mut dist, key(&d.kept, &d.bottomed, bits), d.weight)?;
+        }
+        let result = dp(q, &binom, draws, dist, hands_total.clone(), plan.draw, opts)?;
+        out.push(DepthResult {
+            keep_weight,
+            hands_total: hands_total.clone(),
+            outputs: result.outputs,
+            denominator: result.denominator,
+        });
+    }
+    Ok(out)
 }
 
 /// Per depth, every drawn-hand composition with P(output `output` | keep it) (MATH §9.5).
@@ -150,16 +170,18 @@ pub fn hand_values<W: Weight>(
         return Err(invalid("output index out of range"));
     }
     let binom = binom_for::<W>(q, plan.draw);
+    let hands = transitions(&binom, &q.counts, q.pool, plan.draw)?;
+    let mut draws = DrawCache::default();
     let mut cache: FxHashMap<(Vec<u16>, Vec<u16>), (W, W)> = FxHashMap::default();
     let mut per_depth = Vec::with_capacity(plan.bottoms.len());
     for m in 0..=plan.max_depth() {
         let mut values = Vec::new();
-        for d in drawn_hands(q, plan, &binom, m)? {
+        for d in drawn_hands(&hands, plan, m)? {
             let cache_key = (d.kept, d.bottomed);
             if !cache.contains_key(&cache_key) {
                 let mut start: Dist<W> = Dist::default();
                 start.insert(key(&cache_key.0, &cache_key.1, 1u64 << KEEP_BIT), W::one());
-                let out = dp(q, &binom, start, W::one(), plan.draw, opts)?;
+                let out = dp(q, &binom, &mut draws, start, W::one(), plan.draw, opts)?;
                 let success = out.outputs[output].clone();
                 cache.insert(cache_key.clone(), (success, out.denominator));
             }
@@ -233,6 +255,20 @@ mod tests {
             hit * depths[0].denominator
         );
         assert_eq!(depths[1].keep_weight, depths[1].hands_total); // forced keep at M
+    }
+
+    /// With a free mulligan, depth 1 bottoms as many cards as depth 0 and is reused; it
+    /// must equal the same depth computed afresh (depth 0 of a plan without the repeat).
+    #[test]
+    fn a_free_mulligan_repeats_the_first_depth_exactly() {
+        let (q, free) = four_of(2, 1); // bottoms [0, 0, 1]
+        let (_, plain) = four_of(1, 0); // bottoms [0, 1]
+        let reused: Vec<DepthResult<u128>> = depths(&q, &free, &OPTS).unwrap();
+        let fresh: Vec<DepthResult<u128>> = depths(&q, &plain, &OPTS).unwrap();
+        assert_eq!(free.bottoms, vec![0, 0, 1]);
+        assert_eq!(reused[1], fresh[0]);
+        assert_eq!(reused[0], fresh[0]);
+        assert_eq!(reused[2], fresh[1]); // the last depth keeps every hand in both
     }
 
     #[test]

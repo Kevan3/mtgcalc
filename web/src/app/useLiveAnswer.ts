@@ -75,6 +75,10 @@ export function useLiveAnswer(
   );
 
   const manual = parsed.ok && parsed.setup.question?.kind === "howmany";
+  // Its searches are shared between workers: start them while the player sets it up.
+  useEffect(() => {
+    if (manual) engine.current?.warmUp();
+  }, [manual, makeWorker]);
   const [ranJob, setRanJob] = useState<string | null>(null);
   const waiting = manual && job !== ranJob;
 

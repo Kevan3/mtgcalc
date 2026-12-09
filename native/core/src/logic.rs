@@ -237,7 +237,63 @@ pub mod op {
 
 /// A validated postfix Boolean program over predicate bits (ADR-0006).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Program(Vec<i64>);
+pub struct Program {
+    code: Vec<i64>,
+    /// The most values on the stack at once (found by validation).
+    depth: usize,
+}
+
+/// Programs whose stack fits this many values evaluate without allocating.
+const INLINE_STACK: usize = 32;
+
+/// An evaluation stack: in place for the usual small programs, on the heap otherwise.
+struct Stack<T: Copy> {
+    inline: [T; INLINE_STACK],
+    heap: Vec<T>,
+    len: usize,
+}
+
+impl<T: Copy> Stack<T> {
+    fn new(depth: usize, fill: T) -> Self {
+        let heap = if depth > INLINE_STACK {
+            vec![fill; depth]
+        } else {
+            Vec::new()
+        };
+        Stack {
+            inline: [fill; INLINE_STACK],
+            heap,
+            len: 0,
+        }
+    }
+
+    fn slots(&mut self) -> &mut [T] {
+        if self.heap.is_empty() {
+            &mut self.inline
+        } else {
+            &mut self.heap
+        }
+    }
+
+    fn push(&mut self, v: T) {
+        let len = self.len;
+        self.slots()[len] = v;
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> T {
+        self.len -= 1;
+        let len = self.len;
+        self.slots()[len]
+    }
+
+    /// Removes the top `n` values and returns them (still readable until the next push).
+    fn pop_n(&mut self, n: usize) -> &[T] {
+        self.len -= n;
+        let len = self.len;
+        &self.slots()[len..len + n]
+    }
+}
 
 impl Program {
     /// Validates `code`: known opcodes, operands present, bit indexes below 64, positive
@@ -247,6 +303,7 @@ impl Program {
     /// [`crate::Error::Invalid`] describing the first problem found.
     pub fn new(code: Vec<i64>) -> Result<Self> {
         let mut depth: usize = 0;
+        let mut most: usize = 0;
         let mut pc = 0;
         while pc < code.len() {
             let opcode = code[pc];
@@ -284,6 +341,7 @@ impl Program {
                 .checked_sub(pops)
                 .ok_or_else(|| invalid(format!("stack underflow at {pc}")))?
                 + pushes;
+            most = most.max(depth);
             pc += 1 + arity;
         }
         if depth != 1 {
@@ -291,7 +349,7 @@ impl Program {
                 "program leaves {depth} values, expected 1"
             )));
         }
-        Ok(Program(code))
+        Ok(Program { code, depth: most })
     }
 
     /// `self AND BIT(bit)` (postfix concatenation, Python's `conjoin_bit`, ADR-0006).
@@ -299,7 +357,7 @@ impl Program {
     /// # Errors
     /// [`crate::Error::Invalid`] if `bit` does not fit in 64 bits.
     pub fn conjoin_bit(&self, bit: u32) -> Result<Program> {
-        let mut code = self.0.clone();
+        let mut code = self.code.clone();
         code.extend([op::BIT, i64::from(bit), op::AND, 2]);
         Program::new(code)
     }
@@ -310,8 +368,8 @@ impl Program {
     /// Never: the program was validated by [`Program::new`].
     #[must_use]
     pub fn eval(&self, bits: u64) -> bool {
-        let code = &self.0;
-        let mut stack: Vec<bool> = Vec::with_capacity(8);
+        let code = &self.code;
+        let mut stack = Stack::new(self.depth, false);
         let mut pc = 0;
         while pc < code.len() {
             let opcode = code[pc];
@@ -319,18 +377,17 @@ impl Program {
                 op::BIT => stack.push(bits >> code[pc + 1] & 1 == 1),
                 op::CONST => stack.push(code[pc + 1] != 0),
                 op::NOT => {
-                    let v = stack.pop().expect("validated");
+                    let v = stack.pop();
                     stack.push(!v);
                 }
                 op::XOR | op::IMPLIES => {
-                    let b = stack.pop().expect("validated");
-                    let a = stack.pop().expect("validated");
+                    let b = stack.pop();
+                    let a = stack.pop();
                     stack.push(if opcode == op::XOR { a != b } else { !a || b });
                 }
                 _ => {
                     let (k, n) = counts(code, pc);
-                    let args = stack.split_off(stack.len() - n);
-                    let t = args.iter().filter(|&&a| a).count();
+                    let t = stack.pop_n(n).iter().filter(|&&a| a).count();
                     stack.push(match opcode {
                         op::AND => t == n,
                         op::OR => t > 0,
@@ -341,7 +398,7 @@ impl Program {
             }
             pc += 1 + op::arity(opcode);
         }
-        stack[0]
+        stack.pop()
     }
 
     /// Kleene strong three-valued evaluation: bit `i` is unknown unless set in `known`.
@@ -351,8 +408,8 @@ impl Program {
     /// Never: the program was validated by [`Program::new`].
     #[must_use]
     pub fn eval3(&self, bits: u64, known: u64) -> Option<bool> {
-        let code = &self.0;
-        let mut stack: Vec<Option<bool>> = Vec::with_capacity(8);
+        let code = &self.code;
+        let mut stack = Stack::new(self.depth, None);
         let mut pc = 0;
         while pc < code.len() {
             let opcode = code[pc];
@@ -363,17 +420,17 @@ impl Program {
                 }
                 op::CONST => stack.push(Some(code[pc + 1] != 0)),
                 op::NOT => {
-                    let v = stack.pop().expect("validated");
+                    let v = stack.pop();
                     stack.push(v.map(|x| !x));
                 }
                 op::XOR => {
-                    let b = stack.pop().expect("validated");
-                    let a = stack.pop().expect("validated");
+                    let b = stack.pop();
+                    let a = stack.pop();
                     stack.push(a.zip(b).map(|(x, y)| x != y));
                 }
                 op::IMPLIES => {
-                    let b = stack.pop().expect("validated");
-                    let a = stack.pop().expect("validated");
+                    let b = stack.pop();
+                    let a = stack.pop();
                     stack.push(match (a, b) {
                         (Some(false), _) | (_, Some(true)) => Some(true),
                         (Some(true), Some(false)) => Some(false),
@@ -382,7 +439,7 @@ impl Program {
                 }
                 _ => {
                     let (k, n) = counts(code, pc);
-                    let args = stack.split_off(stack.len() - n);
+                    let args = stack.pop_n(n);
                     let t = args.iter().filter(|&&a| a == Some(true)).count();
                     let u = args.iter().filter(|a| a.is_none()).count();
                     let (k, decided_false) = match opcode {
@@ -404,7 +461,7 @@ impl Program {
             }
             pc += 1 + op::arity(opcode);
         }
-        stack[0]
+        stack.pop()
     }
 }
 
@@ -481,6 +538,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Programs deeper than the in-place stack evaluate on the heap, with the same rules.
+    #[test]
+    fn deep_programs_evaluate_like_shallow_ones() {
+        let n = i64::try_from(INLINE_STACK).unwrap() + 8; // bits 0..n, one operand each
+        let operands = || (0..n).flat_map(|i| [op::BIT, i]);
+        let and_all = Program::new(operands().chain([op::AND, n]).collect()).unwrap();
+        let at_least = Program::new(operands().chain([op::ATLEAST, 3, n]).collect()).unwrap();
+        assert!(and_all.depth > INLINE_STACK && at_least.depth > INLINE_STACK);
+        let all = (1u64 << n) - 1;
+        assert!(and_all.eval(all));
+        assert!(!and_all.eval(all ^ 1));
+        assert!(at_least.eval(0b111));
+        assert!(!at_least.eval(0b11));
+        assert_eq!(and_all.eval3(all, all), Some(true));
+        assert_eq!(and_all.eval3(0, 1), Some(false));
+        assert_eq!(and_all.eval3(all, all ^ 1), None);
+        assert_eq!(at_least.eval3(0b111, 0b111), Some(true));
+        assert_eq!(at_least.eval3(0, all ^ 0b111), None);
+        assert_eq!(at_least.eval3(0, all ^ 0b11), Some(false));
     }
 
     #[test]

@@ -29,7 +29,7 @@ from mtgcalc import (
     threshold_table,
     turn_table,
 )
-from mtgcalc.analysis.mulligan import run_mulligan
+from mtgcalc.analysis.mulligan import run_mulligan, strategy_values
 from mtgcalc.analysis.optimizer import is_monotone
 from mtgcalc.analysis.prepare import prepare
 from mtgcalc.errors import InfeasibleError, ValidationError
@@ -137,6 +137,8 @@ def test_optimal_keep_dominates_keep_rule() -> None:
 def test_run_mulligan_requires_mulligan() -> None:
     with pytest.raises(ValidationError):
         run_mulligan(prepare(Scenario(LANDS), {"x": count("land") >= 1}))
+    with pytest.raises(ValidationError):
+        strategy_values(prepare(Scenario(LANDS), {"x": count("land") >= 1}))
     with pytest.raises(ValidationError):
         optimal_keep(Scenario(LANDS), "land >= 1")
 

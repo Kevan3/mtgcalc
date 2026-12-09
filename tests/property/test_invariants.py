@@ -25,6 +25,7 @@ from mtgcalc import (
     optimal_keep,
     tag,
 )
+from mtgcalc.analysis.mulligan import run_mulligan, strategy_values
 from mtgcalc.analysis.optimizer import OptimizeProblem, Variable, is_monotone, optimize
 from mtgcalc.analysis.prepare import prepare
 from mtgcalc.api import probability
@@ -133,6 +134,19 @@ def test_p10_optimal_keep_dominates_any_keep_rule(case: tuple[Scenario, Query]) 
     rule = mulligan_report(sc, q.condition, turn=q.turn)
     best = optimal_keep(sc, q.condition, turn=q.turn)
     assert best.value >= rule.p_success
+
+
+@settings(max_examples=60)
+@given(mulligan_cases())
+def test_p10b_strategy_shortcut_equals_the_full_mulligan_run(
+    case: tuple[Scenario, Query],
+) -> None:
+    """``strategy_values`` skips the "always keep" outputs; the strategy must not change."""
+    sc, q = case
+    prep = prepare(sc, {"a": q.condition, "b": Not(q.condition)}, turn=q.turn)
+    for engine in (ExactEngine(), None):  # the Python reference, then the default engine
+        full = run_mulligan(prep, engine=engine).strategy
+        assert strategy_values(prep, engine=engine) == full
 
 
 @st.composite

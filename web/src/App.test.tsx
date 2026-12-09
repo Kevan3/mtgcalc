@@ -616,8 +616,10 @@ describe("App", () => {
   it("answers 'How many should I play?' only when asked, since it can take a while", async () => {
     const { user, answer, traffic } = setup();
     await within(answer()).findByText(FIRST);
+    expect(traffic.workers).toBe(1);
     await user.click(screen.getByRole("radio", { name: /How many should I play\?/u }));
     expect(within(answer()).getByRole("status")).toHaveTextContent(STATUS.pressRun);
+    expect(traffic.workers).toBe(navigator.hardwareConcurrency); // ready to share the search
     const before = traffic.requests.length;
     await user.clear(screen.getByLabelText("Target: in what percent of games?"));
     await user.type(screen.getByLabelText("Target: in what percent of games?"), "40");
